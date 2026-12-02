@@ -2,8 +2,7 @@
 
 [![Game](https://img.shields.io/badge/Game-Dragon%20Ball%3A%20Sparking!%20ZERO-orange)](https://github.com/IgorCarlosDias/Battle-Fatigue-Low-HP-Stance-)
 [![Author](https://img.shields.io/badge/Author-Zayko96-blueviolet)](https://gamebanana.com/members/Zayko96)
-[![Mod Manager](https://img.shields.io/badge/Unverum-Compatible-brightgreen)](https://gamebanana.com/tools/18251)
-[![Loader](https://img.shields.io/badge/Requires-UE4SS-blue)](https://github.com/UE4SS-RE/RE-UE4SS)
+[![Type](https://img.shields.io/badge/Plugin-Native%20C%2B%2B%20ASI%20(Zero%20UE4SS)-brightgreen)](https://github.com/IgorCarlosDias/Battle-Fatigue-Low-HP-Stance-/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **Created by:** **Zayko96**  
@@ -32,56 +31,51 @@ O mod **Battle Fatigue** traz essa imersão de volta: quando qualquer lutador en
 - **100% Visual / Zero Input Delay:** Hooks the engine's visual animation cache (`KoratCharacterLocomotionComponent`). Moving, dashing, blocking, vanishes, counters, charging ki, or attacking immediately cancels the pose on the exact same frame.
 - **Universal Compatibility:** Works across the base roster, DLCs, transformations, and custom modded characters (no `.pak` / `.utoc` asset conflicts).
 - **Desativa-se em partidas online (melhor esforço):** Attempts to disable itself automatically during online matches and replays.
-- **Lightweight UE4SS Hook:** Runs synchronously on the Game Thread via UE4SS without spawning background threads.
+- **Native C++ `.asi` Plugin (Zero UE4SS):** Standalone native plugin running synchronously on the Game Thread via direct `UFunction::Func` hooking (~12 µs/call measured in-game, zero UE4SS/Lua dependency).
 
 ---
 
 ## 📋 Requirements / Requisitos
 
-- **Dragon Ball: Sparking! ZERO** (PC — Steam / Windows 64-bit)
-- **Unverum** *(Recommended / 1-click install)* **OR** **UE4SS (v3.0+)** installed in `SparkingZERO\Binaries\Win64\`.
+- **Dragon Ball: Sparking! ZERO** (PC — Steam / Windows 64-bit, or SteamOS / Steam Deck)
+- **Ultimate ASI Loader (`dsound.dll`)** in `SparkingZERO\Binaries\Win64\` *(already included if you use Unverum, UTOC Signature Bypass, or BetterfightZ)*.
+- **No UE4SS required!**
 
 ---
 
 ## 🛠️ Installation / Instalação
 
-### Option 1 — Unverum (Recommended / 1-Click)
-1. Download `Battle-Fatigue-Low-HP-Stance-v1.1.0.zip`.
-2. Drag and drop the `.zip` file directly into your **Unverum** window.
-3. Check **Battle Fatigue (Low HP Stance)** and click **Launch Game**.
-
-### Option 2 — Manual (UE4SS)
-1. Make sure **UE4SS** is installed in `<GameDirectory>\SparkingZERO\Binaries\Win64\`.
-2. Open the downloaded `.zip` file.
-3. Extract the `ue4ss\BattleFatigue` folder into:
+1. Download `Battle-Fatigue-Low-HP-Stance-v2.0.0.zip`.
+2. Copy `BattleFatigue.asi` and `BattleFatigue.ini` into:
    ```text
-   <GameDirectory>\SparkingZERO\Binaries\Win64\Mods\BattleFatigue\
+   <GameDirectory>\SparkingZERO\Binaries\Win64\plugins\
    ```
-4. Verify that `main.lua` is located at `.../Mods/BattleFatigue/Scripts/main.lua`.
-5. Launch the game (`enabled.txt` inside the folder enables the mod automatically).
+   *(Or extract the `SparkingZERO` folder from the `.zip` directly into your game root directory.)*
+3. Launch the game!
+
+**Steam Deck / SteamOS:** Add `WINEDLLOVERRIDES="dsound=n,b" %command%` to Steam Launch Options.
 
 ---
 
 ## ⚙️ Configuration & In-Game Hotkeys
 
-You can easily tweak settings in `ue4ss/BattleFatigue/Scripts/config.lua`:
+You can tweak settings in `SparkingZERO\Binaries\Win64\plugins\BattleFatigue.ini`:
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `enabled` | `true` | Enable or disable the mod |
+| `enabled` | `1` | Enable or disable the mod |
 | `hpThreshold` | `10000.0` | Health trigger threshold (`10000` = last red bar) |
-| `enablePlayer1` | `true` | Apply to Player 1 |
-| `enablePlayer2` | `true` | Apply to Player 2 / CPU |
-| `groundOnly` | `false` | `false` = ground & air; `true` = ground only |
+| `enablePlayer1` | `1` | Apply to Player 1 |
+| `enablePlayer2` | `1` | Apply to Player 2 / CPU |
+| `groundOnly` | `0` | `0` = ground & air; `1` = ground only |
 | `maxIdleSpeed` | `25.0` | Velocity threshold to consider idle |
-| `enableHotkeys` | `true` | Enable live toggle hotkey (`F7`) |
-| `enableDevHotkeys` | `false` | Enable dev hotkeys (`F8` hot-reload, `F9` diagnostic dump) |
-| `profile` | `false` | Measure hook calls/sec and average µs in `F9` dump |
+| `enableHotkeys` | `1` | Enable live toggle hotkey (`F7`) |
+| `enableDevHotkeys` | `0` | Enable diagnostic dump hotkey (`F9`) |
+| `profile` | `0` | Measure hook calls/sec and average µs in `F9` dump |
 
 ### In-Game Hotkeys:
-- **`F7`** — Toggle Battle Fatigue ON / OFF live (`enableHotkeys = true`).
-- **`F8`** — Hot-reload `config.lua` without restarting the game (requires `enableDevHotkeys = true`).
-- **`F9`** — Dump live animation & health debug info to `%TEMP%\BattleFatigue.log` (requires `enableDevHotkeys = true`).
+- **`F7`** — Toggle Battle Fatigue ON / OFF live (`enableHotkeys=1`).
+- **`F9`** — Dump live diagnostics & profiler stats to `%TEMP%\BattleFatigueASI.log` (requires `enableDevHotkeys=1`).
 
 ---
 

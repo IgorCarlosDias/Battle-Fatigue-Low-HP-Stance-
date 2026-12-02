@@ -2,6 +2,16 @@
 
 All notable changes to **Battle Fatigue (Low HP Stance)** are documented in this file.
 
+## [2.0.0] - 2026-12-02
+
+### Changed
+- **Rewritten as a standalone Native C++ `.asi` plugin (`BattleFatigue.asi`):** Completely removed the UE4SS and Lua dependency.
+- **Direct `UFunction::Func` hooking:** Hooks `SetLocomotionParameterCache` and `UpdateLocomotionParameterCache` synchronously on the Game Thread with dynamic UE5.1 reflection and AOB scanning (measured `~12 µs/call` in-game).
+- **INI configuration (`BattleFatigue.ini`):** All settings (`enabled`, `hpThreshold`, `groundOnly`, `enableHotkeys`, `enableDevHotkeys`, `profile`, `logDebug`) are now configured in `SparkingZERO\Binaries\Win64\plugins\BattleFatigue.ini`.
+- **SteamOS / Steam Deck friendly:** Uses standard `dsound.dll` ASI loading instead of UE4SS.
+
+---
+
 ## [1.1.0] - 2026-11-26
 
 ### Fixed
