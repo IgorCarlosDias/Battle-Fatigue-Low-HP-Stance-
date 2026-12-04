@@ -48,7 +48,9 @@ struct Config {
 static Config g_cfg;
 static HMODULE g_selfModule = nullptr;
 static char g_logPath[MAX_PATH] = {};
+static char g_iniPath[MAX_PATH] = {};
 static double g_qpcFreqInv = 0.0;
+static std::atomic<bool> g_shuttingDown{false};
 
 static double nowSec() {
     LARGE_INTEGER li;
@@ -92,7 +94,7 @@ static void clearLog() {
     if (!f) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    std::fprintf(f, "=== Battle Fatigue v2.0.1 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
+    std::fprintf(f, "=== Battle Fatigue v2.1.0 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::fclose(f);
 }
@@ -117,8 +119,9 @@ static void loadConfig() {
     } else {
         ini = "BattleFatigue.ini";
     }
+    std::snprintf(g_iniPath, sizeof(g_iniPath), "%s", ini.c_str());
 
-    const char* p = ini.c_str();
+    const char* p = g_iniPath;
     g_cfg.enabled               = GetPrivateProfileIntA("BattleFatigue", "enabled", 1, p) != 0;
     g_cfg.hpThreshold           = getIniDouble(p, "hpThreshold", 10000.0);
     g_cfg.fallbackRatio         = getIniDouble(p, "fallbackRatio", 0.30);
@@ -135,6 +138,23 @@ static void loadConfig() {
     g_cfg.enableDevHotkeys      = GetPrivateProfileIntA("BattleFatigue", "enableDevHotkeys", 0, p) != 0;
     g_cfg.profile               = GetPrivateProfileIntA("BattleFatigue", "profile", 0, p) != 0;
     g_cfg.logDebug              = GetPrivateProfileIntA("BattleFatigue", "logDebug", 0, p) != 0;
+}
+
+static void saveConfig() {
+    if (g_iniPath[0] == '\0') return;
+    char buf[64] = {};
+    const char* p = g_iniPath;
+    WritePrivateProfileStringA("BattleFatigue", "enabled", g_cfg.enabled ? "1" : "0", p);
+    std::snprintf(buf, sizeof(buf), "%.1f", g_cfg.hpThreshold);
+    WritePrivateProfileStringA("BattleFatigue", "hpThreshold", buf, p);
+    WritePrivateProfileStringA("BattleFatigue", "enablePlayer1", g_cfg.enablePlayer1 ? "1" : "0", p);
+    WritePrivateProfileStringA("BattleFatigue", "enablePlayer2", g_cfg.enablePlayer2 ? "1" : "0", p);
+    WritePrivateProfileStringA("BattleFatigue", "groundOnly", g_cfg.groundOnly ? "1" : "0", p);
+    std::snprintf(buf, sizeof(buf), "%.2f", g_cfg.idleDelaySec);
+    WritePrivateProfileStringA("BattleFatigue", "idleDelaySec", buf, p);
+    std::snprintf(buf, sizeof(buf), "%.2f", g_cfg.airTransitionDelaySec);
+    WritePrivateProfileStringA("BattleFatigue", "airTransitionDelaySec", buf, p);
+    WritePrivateProfileStringA("BattleFatigue", "enableHotkeys", g_cfg.enableHotkeys ? "1" : "0", p);
 }
 
 // ============================================================================
@@ -562,7 +582,7 @@ struct EngineSchema {
     PropInfo pMovementMode;
     PropInfo pVelocity;
 
-    // Online / World properties
+    // Online / World / Pause properties
     PropInfo pBattleSetting;
     PropInfo pOnlineBattleFlg; // inside BattleSetting
     PropInfo pOnlineObserver;
@@ -570,6 +590,9 @@ struct EngineSchema {
     PropInfo pNetDriver;
     PropInfo pDemoNetDriver;
     PropInfo pGameState;
+    PropInfo pPersistentLevel;
+    PropInfo pWorldSettings;
+    PropInfo pPauserPlayerState;
 };
 
 static EngineSchema g_schema;
@@ -645,6 +668,7 @@ struct FighterState {
 
 static FighterState g_fighters[2];
 static UObject*     g_gameInstance  = nullptr;
+static std::atomic<UObject*> g_activeWorld{nullptr};
 static bool         g_inValidBattle = false;
 static const char*  g_battleFail    = "not_run";
 static double       g_nextTickClock = 0.0;
@@ -849,9 +873,24 @@ static bool getBattle(BattleCtx& out, double now, UObject* hintLoco) {
     if (!world) { g_battleFail = "no_world"; return false; }
 
     if (!g_schema.pGameState.valid()) {
-        g_schema.pNetDriver     = findProperty(world->ClassPrivate, "NetDriver");
-        g_schema.pDemoNetDriver = findProperty(world->ClassPrivate, "DemoNetDriver");
-        g_schema.pGameState     = findProperty(world->ClassPrivate, "GameState");
+        g_schema.pNetDriver       = findProperty(world->ClassPrivate, "NetDriver");
+        g_schema.pDemoNetDriver   = findProperty(world->ClassPrivate, "DemoNetDriver");
+        g_schema.pGameState       = findProperty(world->ClassPrivate, "GameState");
+        g_schema.pPersistentLevel = findProperty(world->ClassPrivate, "PersistentLevel");
+    }
+    if (g_schema.pPersistentLevel.valid() && !g_schema.pPauserPlayerState.valid()) {
+        UObject* pLvl = readPtr(world, g_schema.pPersistentLevel.offset);
+        if (isValidObj(pLvl) && pLvl->ClassPrivate) {
+            if (!g_schema.pWorldSettings.valid()) {
+                g_schema.pWorldSettings = findProperty(pLvl->ClassPrivate, "WorldSettings");
+            }
+            if (g_schema.pWorldSettings.valid()) {
+                UObject* ws = readPtr(pLvl, g_schema.pWorldSettings.offset);
+                if (isValidObj(ws) && ws->ClassPrivate) {
+                    g_schema.pPauserPlayerState = findProperty(ws->ClassPrivate, "PauserPlayerState");
+                }
+            }
+        }
     }
 
     if (g_schema.pNetDriver.valid() && isValidObj(readPtr(world, g_schema.pNetDriver.offset))) { g_battleFail = "net_driver"; return false; }
@@ -906,6 +945,7 @@ static bool getBattle(BattleCtx& out, double now, UObject* hintLoco) {
     out.p1 = getPawn(0);
     out.p2 = getPawn(1);
     if (!out.p1 && !out.p2) { g_battleFail = "no_pawns"; return false; }
+    g_activeWorld.store(world, std::memory_order_release);
     g_battleFail = "ok";
     return true;
 }
@@ -1058,6 +1098,7 @@ static void runThrottledTick(double now, UObject* hintLoco) {
     if (!getBattle(b, now, hintLoco)) {
         if (g_inValidBattle) {
             g_inValidBattle = false;
+            g_activeWorld.store(nullptr, std::memory_order_release);
             g_fighters[0].reset();
             g_fighters[1].reset();
         }
@@ -1080,7 +1121,7 @@ static void runThrottledTick(double now, UObject* hintLoco) {
 // Diagnostic Dump (F9 when enableDevHotkeys=1)
 // ============================================================================
 static void dumpDiagnostics() {
-    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.0.1 [F9-hotkey] ==========");
+    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.1.0 [F9-hotkey] ==========");
     writeLog(true, "enabled=%d hookFiredCount=%llu (update=%llu, set=%llu) inValidBattle=%d battleFail=%s",
              g_cfg.enabled ? 1 : 0,
              static_cast<unsigned long long>(g_hookFiredCount),
@@ -1341,6 +1382,349 @@ static void hookSetLocomotion(UObject* context, void* stack, void* result) {
 }
 
 // ============================================================================
+// Exclusive Battle Fatigue Pause Menu (Dark Win32 Overlay, Zero DX12 Hooks)
+// Appears automatically when Start/Pause is pressed in battle (or via F8).
+// ============================================================================
+static HWND g_menuHwnd = nullptr;
+static bool g_menuManualToggle = false;
+static bool g_f8Down = false;
+static char g_menuStatus[64] = "Auto-saved to BattleFatigue.ini";
+
+static bool isBattlePaused() {
+    UObject* world = g_activeWorld.load(std::memory_order_acquire);
+    if (!world || !isValidObj(world)) return false;
+    if (!g_schema.pPersistentLevel.valid() || !g_schema.pWorldSettings.valid() || !g_schema.pPauserPlayerState.valid()) {
+        return false;
+    }
+    UObject* pLvl = readPtr(world, g_schema.pPersistentLevel.offset);
+    if (!pLvl || !isValidObj(pLvl)) return false;
+    UObject* ws = readPtr(pLvl, g_schema.pWorldSettings.offset);
+    if (!ws || !isValidObj(ws)) return false;
+    UObject* pauser = readPtr(ws, g_schema.pPauserPlayerState.offset);
+    return pauser != nullptr;
+}
+
+static HWND findGameWindow() {
+    struct EnumCtx { DWORD pid; HWND best; };
+    EnumCtx ctx{ GetCurrentProcessId(), nullptr };
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<EnumCtx*>(lp);
+        if (hwnd == g_menuHwnd || !IsWindowVisible(hwnd)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != c->pid) return TRUE;
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        if ((r.right - r.left) >= 640 && (r.bottom - r.top) >= 360) {
+            c->best = hwnd;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.best;
+}
+
+enum MenuBtnId {
+    BTN_NONE = 0,
+    BTN_ENABLED,
+    BTN_HP_MINUS,
+    BTN_HP_PLUS,
+    BTN_HP_10K,
+    BTN_HP_15K,
+    BTN_HP_20K,
+    BTN_P1,
+    BTN_P2,
+    BTN_MIDAIR,
+    BTN_IDLE_MINUS,
+    BTN_IDLE_PLUS,
+    BTN_AIR_MINUS,
+    BTN_AIR_PLUS,
+    BTN_F7,
+    BTN_RESET
+};
+
+struct MenuHitBox {
+    RECT rc;
+    MenuBtnId id;
+};
+
+static std::vector<MenuHitBox> g_hitBoxes;
+static MenuBtnId g_hoverBtn = BTN_NONE;
+static HFONT g_fontTitle = nullptr;
+static HFONT g_fontBody  = nullptr;
+static HFONT g_fontSmall = nullptr;
+
+static void drawRoundedBox(HDC hdc, RECT rc, COLORREF fill, COLORREF border, int radius = 6) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ oldB = SelectObject(hdc, br);
+    HGDIOBJ oldP = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, oldB);
+    SelectObject(hdc, oldP);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+static void drawButton(HDC hdc, RECT rc, const char* text, MenuBtnId id, COLORREF fill, COLORREF hoverFill, COLORREF textCol) {
+    g_hitBoxes.push_back({ rc, id });
+    bool hov = (g_hoverBtn == id);
+    drawRoundedBox(hdc, rc, hov ? hoverFill : fill, hov ? RGB(245, 158, 11) : RGB(51, 65, 85), 6);
+    SetTextColor(hdc, textCol);
+    SelectObject(hdc, g_fontSmall);
+    DrawTextA(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void paintMenu(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT client{};
+    GetClientRect(hwnd, &client);
+
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+    HGDIOBJ oldBmp = SelectObject(memDC, bmp);
+
+    g_hitBoxes.clear();
+    SetBkMode(memDC, TRANSPARENT);
+
+    // Card background + border
+    drawRoundedBox(memDC, client, RGB(16, 21, 34), RGB(56, 72, 102), 10);
+
+    // Header bar + orange/gold accent
+    RECT hdr{ 1, 1, client.right - 1, 46 };
+    HBRUSH hdrBr = CreateSolidBrush(RGB(24, 32, 52));
+    FillRect(memDC, &hdr, hdrBr);
+    DeleteObject(hdrBr);
+
+    RECT accent{ 1, 1, client.right - 1, 5 };
+    HBRUSH accBr = CreateSolidBrush(RGB(245, 158, 11));
+    FillRect(memDC, &accent, accBr);
+    DeleteObject(accBr);
+
+    SelectObject(memDC, g_fontTitle);
+    SetTextColor(memDC, RGB(248, 250, 252));
+    RECT titleRc{ 14, 10, client.right - 14, 42 };
+    DrawTextA(memDC, "BATTLE FATIGUE  v2.1", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    int y = 58;
+    const int W = client.right;
+    const int rowH = 32;
+
+    auto drawToggleRow = [&](const char* label, bool val, MenuBtnId id) {
+        SelectObject(memDC, g_fontBody);
+        SetTextColor(memDC, RGB(226, 232, 240));
+        RECT lr{ 14, y, W - 90, y + rowH };
+        DrawTextA(memDC, label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT br{ W - 78, y + 4, W - 14, y + rowH - 4 };
+        COLORREF bg  = val ? RGB(22, 163, 74) : RGB(71, 85, 105);
+        COLORREF hov = val ? RGB(34, 197, 94) : RGB(100, 116, 139);
+        drawButton(memDC, br, val ? "ON" : "OFF", id, bg, hov, RGB(255, 255, 255));
+        y += rowH + 4;
+    };
+
+    auto drawStepperRow = [&](const char* label, const char* valText, MenuBtnId minusId, MenuBtnId plusId) {
+        SelectObject(memDC, g_fontBody);
+        SetTextColor(memDC, RGB(226, 232, 240));
+        RECT lr{ 14, y, W - 155, y + rowH };
+        DrawTextA(memDC, label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT mRc{ W - 148, y + 4, W - 120, y + rowH - 4 };
+        RECT vRc{ W - 118, y + 4, W - 44,  y + rowH - 4 };
+        RECT pRc{ W - 42,  y + 4, W - 14,  y + rowH - 4 };
+        drawButton(memDC, mRc, "-", minusId, RGB(30, 41, 59), RGB(51, 65, 85), RGB(248, 250, 252));
+        SelectObject(memDC, g_fontSmall);
+        SetTextColor(memDC, RGB(245, 158, 11));
+        DrawTextA(memDC, valText, -1, &vRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        drawButton(memDC, pRc, "+", plusId, RGB(30, 41, 59), RGB(51, 65, 85), RGB(248, 250, 252));
+        y += rowH + 4;
+    };
+
+    char valBuf[48] = {};
+
+    drawToggleRow("Enable Mod (F7)", g_cfg.enabled, BTN_ENABLED);
+
+    std::snprintf(valBuf, sizeof(valBuf), "%.0f HP", g_cfg.hpThreshold);
+    drawStepperRow("HP Threshold", valBuf, BTN_HP_MINUS, BTN_HP_PLUS);
+
+    // Quick HP presets
+    {
+        int bw = (W - 40) / 3;
+        drawButton(memDC, { 14, y, 14 + bw, y + 24 }, "10k (Red)", BTN_HP_10K, RGB(30, 41, 59), RGB(51, 65, 85), RGB(226, 232, 240));
+        drawButton(memDC, { 20 + bw, y, 20 + bw * 2, y + 24 }, "15k HP", BTN_HP_15K, RGB(30, 41, 59), RGB(51, 65, 85), RGB(226, 232, 240));
+        drawButton(memDC, { 26 + bw * 2, y, W - 14, y + 24 }, "20k HP", BTN_HP_20K, RGB(30, 41, 59), RGB(51, 65, 85), RGB(226, 232, 240));
+        y += 32;
+    }
+
+    drawToggleRow("Player 1", g_cfg.enablePlayer1, BTN_P1);
+    drawToggleRow("Player 2 / CPU", g_cfg.enablePlayer2, BTN_P2);
+    drawToggleRow("Mid-Air Stance", !g_cfg.groundOnly, BTN_MIDAIR);
+
+    std::snprintf(valBuf, sizeof(valBuf), "%.2f s", g_cfg.idleDelaySec);
+    drawStepperRow("Idle Delay", valBuf, BTN_IDLE_MINUS, BTN_IDLE_PLUS);
+
+    std::snprintf(valBuf, sizeof(valBuf), "%.2f s", g_cfg.airTransitionDelaySec);
+    drawStepperRow("Air Delay", valBuf, BTN_AIR_MINUS, BTN_AIR_PLUS);
+
+    drawToggleRow("F7 Live Hotkey", g_cfg.enableHotkeys, BTN_F7);
+
+    y += 4;
+    drawButton(memDC, { 14, y, W - 14, y + 28 }, "Reset Defaults", BTN_RESET, RGB(51, 65, 85), RGB(71, 85, 105), RGB(248, 250, 252));
+    y += 34;
+
+    SelectObject(memDC, g_fontSmall);
+    SetTextColor(memDC, RGB(148, 163, 184));
+    RECT stRc{ 14, y, W - 14, y + 20 };
+    DrawTextA(memDC, g_menuStatus, -1, &stRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    BitBlt(hdc, 0, 0, client.right, client.bottom, memDC, 0, 0, SRCCOPY);
+    SelectObject(memDC, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(memDC);
+    EndPaint(hwnd, &ps);
+}
+
+static MenuBtnId hitTestMenu(int x, int y) {
+    POINT pt{ x, y };
+    for (const auto& hb : g_hitBoxes) {
+        if (PtInRect(&hb.rc, pt)) return hb.id;
+    }
+    return BTN_NONE;
+}
+
+static void handleMenuClick(MenuBtnId id) {
+    if (id == BTN_NONE) return;
+    switch (id) {
+        case BTN_ENABLED:    g_cfg.enabled = !g_cfg.enabled; break;
+        case BTN_HP_MINUS:   g_cfg.hpThreshold = (g_cfg.hpThreshold > 1000.0) ? (g_cfg.hpThreshold - 1000.0) : 1000.0; break;
+        case BTN_HP_PLUS:    g_cfg.hpThreshold = (g_cfg.hpThreshold < 50000.0) ? (g_cfg.hpThreshold + 1000.0) : 50000.0; break;
+        case BTN_HP_10K:     g_cfg.hpThreshold = 10000.0; break;
+        case BTN_HP_15K:     g_cfg.hpThreshold = 15000.0; break;
+        case BTN_HP_20K:     g_cfg.hpThreshold = 20000.0; break;
+        case BTN_P1:         g_cfg.enablePlayer1 = !g_cfg.enablePlayer1; break;
+        case BTN_P2:         g_cfg.enablePlayer2 = !g_cfg.enablePlayer2; break;
+        case BTN_MIDAIR:     g_cfg.groundOnly = !g_cfg.groundOnly; break;
+        case BTN_IDLE_MINUS: g_cfg.idleDelaySec = (g_cfg.idleDelaySec > 0.02) ? (g_cfg.idleDelaySec - 0.02) : 0.0; break;
+        case BTN_IDLE_PLUS:  g_cfg.idleDelaySec = (g_cfg.idleDelaySec < 0.38) ? (g_cfg.idleDelaySec + 0.02) : 0.40; break;
+        case BTN_AIR_MINUS:  g_cfg.airTransitionDelaySec = (g_cfg.airTransitionDelaySec > 0.10) ? (g_cfg.airTransitionDelaySec - 0.05) : 0.05; break;
+        case BTN_AIR_PLUS:   g_cfg.airTransitionDelaySec = (g_cfg.airTransitionDelaySec < 0.55) ? (g_cfg.airTransitionDelaySec + 0.05) : 0.60; break;
+        case BTN_F7:         g_cfg.enableHotkeys = !g_cfg.enableHotkeys; break;
+        case BTN_RESET:
+            g_cfg.enabled = true;
+            g_cfg.hpThreshold = 10000.0;
+            g_cfg.enablePlayer1 = true;
+            g_cfg.enablePlayer2 = true;
+            g_cfg.groundOnly = false;
+            g_cfg.idleDelaySec = 0.08;
+            g_cfg.airTransitionDelaySec = 0.25;
+            g_cfg.enableHotkeys = true;
+            break;
+        default: return;
+    }
+    saveConfig();
+    std::snprintf(g_menuStatus, sizeof(g_menuStatus), "Saved! (F8 = toggle menu)");
+    if (g_menuHwnd) InvalidateRect(g_menuHwnd, nullptr, FALSE);
+}
+
+static LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE; // Click buttons without stealing focus from Sparking! ZERO
+        case WM_PAINT:
+            paintMenu(hwnd);
+            return 0;
+        case WM_MOUSEMOVE: {
+            MenuBtnId h = hitTestMenu(static_cast<int>(static_cast<short>(LOWORD(lp))),
+                                      static_cast<int>(static_cast<short>(HIWORD(lp))));
+            if (h != g_hoverBtn) {
+                g_hoverBtn = h;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            MenuBtnId id = hitTestMenu(static_cast<int>(static_cast<short>(LOWORD(lp))),
+                                       static_cast<int>(static_cast<short>(HIWORD(lp))));
+            handleMenuClick(id);
+            return 0;
+        }
+        case WM_TIMER: {
+            if (g_shuttingDown.load(std::memory_order_acquire)) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+            if (f8 && !g_f8Down) g_menuManualToggle = !g_menuManualToggle;
+            g_f8Down = f8;
+
+            HWND gameHwnd = findGameWindow();
+            bool gameFocused = (gameHwnd != nullptr && GetForegroundWindow() == gameHwnd);
+            bool shouldShow = gameFocused && (isBattlePaused() || g_menuManualToggle);
+            bool isVis = IsWindowVisible(hwnd) != FALSE;
+
+            if (shouldShow) {
+                RECT gr{};
+                GetWindowRect(gameHwnd, &gr);
+                const int panelW = 310;
+                const int panelH = 445;
+                int px = gr.right - panelW - 28;
+                int py = gr.top + 85;
+                SetWindowPos(hwnd, HWND_TOPMOST, px, py, panelW, panelH,
+                             SWP_NOACTIVATE | (isVis ? 0 : SWP_SHOWWINDOW));
+                if (!isVis) InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (isVis) {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return 0;
+        }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+}
+
+static DWORD WINAPI uiThread(LPVOID) {
+    WNDCLASSEXA wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = menuWndProc;
+    wc.hInstance     = g_selfModule;
+    wc.hCursor       = LoadCursorA(nullptr, IDC_ARROW);
+    wc.lpszClassName = "BattleFatiguePauseMenuWnd";
+    RegisterClassExA(&wc);
+
+    g_fontTitle = CreateFontA(19, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+    g_fontBody  = CreateFontA(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+    g_fontSmall = CreateFontA(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+
+    g_menuHwnd = CreateWindowExA(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        wc.lpszClassName, "Battle Fatigue Settings",
+        WS_POPUP | WS_CLIPCHILDREN,
+        100, 100, 310, 445,
+        nullptr, nullptr, g_selfModule, nullptr);
+
+    if (!g_menuHwnd) return 1;
+    SetTimer(g_menuHwnd, 1, 80, nullptr);
+
+    MSG msg{};
+    while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+
+    if (g_fontTitle) DeleteObject(g_fontTitle);
+    if (g_fontBody)  DeleteObject(g_fontBody);
+    if (g_fontSmall) DeleteObject(g_fontSmall);
+    return 0;
+}
+
+// ============================================================================
 // Initialization Thread (runs once at boot, then exits cleanly)
 // ============================================================================
 static DWORD WINAPI initThread(LPVOID) {
@@ -1352,7 +1736,7 @@ static DWORD WINAPI initThread(LPVOID) {
     loadConfig();
     clearLog();
 
-    writeLog(true, "BattleFatigue v2.0.1 Native ASI starting...");
+    writeLog(true, "BattleFatigue v2.1.0 Native ASI starting...");
 
     if (!resolveEngineGlobals()) {
         writeLog(true, "ERROR: Failed to resolve UE5 globals (GUObjectArray=%p, FNamePool=%p, ProcessEvent=%p)",
@@ -1455,8 +1839,11 @@ static DWORD WINAPI initThread(LPVOID) {
                  g_schema.fnSetCache, reinterpret_cast<void*>(g_schema.origSetFn));
     }
 
-    writeLog(true, "BattleFatigue v2.0.1 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
+    writeLog(true, "BattleFatigue v2.1.0 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
              hooked, g_cfg.enabled ? 1 : 0, g_cfg.hpThreshold);
+
+    HANDLE hUi = CreateThread(nullptr, 0, uiThread, nullptr, 0, nullptr);
+    if (hUi) CloseHandle(hUi);
     return 0;
 }
 
@@ -1469,6 +1856,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         HANDLE h = CreateThread(nullptr, 0, initThread, nullptr, 0, nullptr);
         if (h) CloseHandle(h);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        g_shuttingDown.store(true, std::memory_order_release);
         // Restore original UFunction::Func pointers cleanly on unload
         if (g_schema.fnUpdateCache && g_schema.origUpdateFn) {
             auto** slot = reinterpret_cast<PVOID*>(reinterpret_cast<uint8_t*>(g_schema.fnUpdateCache) + OFF_UFUNC_FUNC);

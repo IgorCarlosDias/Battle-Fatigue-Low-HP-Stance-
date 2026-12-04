@@ -45,7 +45,7 @@ O mod **Battle Fatigue** traz essa imersão de volta: quando qualquer lutador en
 
 ## 🛠️ Installation / Instalação
 
-1. Download `Battle-Fatigue-Low-HP-Stance-v2.0.1.zip`.
+1. Download `Battle-Fatigue-Low-HP-Stance-v2.1.0.zip`.
 2. Copy `BattleFatigue.asi` and `BattleFatigue.ini` into:
    ```text
    <GameDirectory>\SparkingZERO\Binaries\Win64\plugins\
@@ -73,7 +73,9 @@ You can tweak settings in `SparkingZERO\Binaries\Win64\plugins\BattleFatigue.ini
 | `enableDevHotkeys` | `0` | Enable diagnostic dump hotkey (`F9`) |
 | `profile` | `0` | Measure hook calls/sec and average µs in `F9` dump |
 
-### In-Game Hotkeys:
+### In-Game Menu & Hotkeys:
+- **Pause (`Start`) during a fight** — Automatically opens the exclusive **Battle Fatigue** settings panel on the side of the screen (changes apply live and auto-save to `BattleFatigue.ini`).
+- **`F8`** — Manually toggle the Battle Fatigue settings panel anytime.
 - **`F7`** — Toggle Battle Fatigue ON / OFF live (`enableHotkeys=1`).
 - **`F9`** — Dump live diagnostics & profiler stats to `%TEMP%\BattleFatigueASI.log` (requires `enableDevHotkeys=1`).
 

@@ -2,6 +2,15 @@
 
 All notable changes to **Battle Fatigue (Low HP Stance)** are documented in this file.
 
+## [2.1.0] - 2026-12-04
+
+### Added
+- **Exclusive In-Game Pause Menu:** A standalone dark-themed **Battle Fatigue** settings panel now appears automatically on the side of the screen whenever you press **Start / Pause** during a fight (and can also be toggled anytime with **`F8`**).
+- **Live Settings & Auto-Save:** Adjust Mod ON/OFF, HP Threshold (`1,000`–`50,000 HP` + quick `10k` / `15k` / `20k` presets), Player 1 / Player 2 toggles, Mid-Air Stance, Idle/Air delays, F7 hotkey, or Reset Defaults — every change applies live and saves automatically to `BattleFatigue.ini`.
+- **Zero DX12 Hooks:** Built as a lightweight native overlay that never hooks DirectX 12 or steals controller/keyboard focus from the game.
+
+---
+
 ## [2.0.1] - 2026-12-04
 
 ### Fixed
