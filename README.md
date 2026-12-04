@@ -45,7 +45,7 @@ O mod **Battle Fatigue** traz essa imersão de volta: quando qualquer lutador en
 
 ## 🛠️ Installation / Instalação
 
-1. Download `Battle-Fatigue-Low-HP-Stance-v2.0.0.zip`.
+1. Download `Battle-Fatigue-Low-HP-Stance-v2.0.1.zip`.
 2. Copy `BattleFatigue.asi` and `BattleFatigue.ini` into:
    ```text
    <GameDirectory>\SparkingZERO\Binaries\Win64\plugins\

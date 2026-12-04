@@ -92,7 +92,7 @@ static void clearLog() {
     if (!f) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    std::fprintf(f, "=== Battle Fatigue v2.0.0 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
+    std::fprintf(f, "=== Battle Fatigue v2.0.1 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::fclose(f);
 }
@@ -1080,7 +1080,7 @@ static void runThrottledTick(double now, UObject* hintLoco) {
 // Diagnostic Dump (F9 when enableDevHotkeys=1)
 // ============================================================================
 static void dumpDiagnostics() {
-    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.0.0 [F9-hotkey] ==========");
+    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.0.1 [F9-hotkey] ==========");
     writeLog(true, "enabled=%d hookFiredCount=%llu (update=%llu, set=%llu) inValidBattle=%d battleFail=%s",
              g_cfg.enabled ? 1 : 0,
              static_cast<unsigned long long>(g_hookFiredCount),
@@ -1352,7 +1352,7 @@ static DWORD WINAPI initThread(LPVOID) {
     loadConfig();
     clearLog();
 
-    writeLog(true, "BattleFatigue v2.0.0 Native ASI starting...");
+    writeLog(true, "BattleFatigue v2.0.1 Native ASI starting...");
 
     if (!resolveEngineGlobals()) {
         writeLog(true, "ERROR: Failed to resolve UE5 globals (GUObjectArray=%p, FNamePool=%p, ProcessEvent=%p)",
@@ -1372,10 +1372,16 @@ static DWORD WINAPI initThread(LPVOID) {
     writeLog(true, "Engine globals OK: ObjObjects=%p (Num=%d) NamePool=%p ProcessEvent=%p",
              g_objObjects, g_objObjects->NumElements, g_namePool, reinterpret_cast<void*>(g_processEvent));
 
-    // Wait for KoratCharacterLocomotionComponent class to be loaded
+    // Wait until KoratCharacterLocomotionComponent is fully linked (ChildProperties + SetLocomotionParameterCache ready)
     for (int attempt = 0; attempt < 240; ++attempt) {
         g_schema.clsLocoComp = findClassByName("KoratCharacterLocomotionComponent");
-        if (g_schema.clsLocoComp) break;
+        if (g_schema.clsLocoComp) {
+            PropInfo pTest = findProperty(g_schema.clsLocoComp, "LocomotionStateCache");
+            UObject* fnTest = findFunction(g_schema.clsLocoComp, "SetLocomotionParameterCache");
+            if (pTest.valid() && fnTest != nullptr) {
+                break;
+            }
+        }
         Sleep(250);
     }
     if (!g_schema.clsLocoComp) {
@@ -1449,7 +1455,7 @@ static DWORD WINAPI initThread(LPVOID) {
                  g_schema.fnSetCache, reinterpret_cast<void*>(g_schema.origSetFn));
     }
 
-    writeLog(true, "BattleFatigue v2.0.0 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
+    writeLog(true, "BattleFatigue v2.0.1 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
              hooked, g_cfg.enabled ? 1 : 0, g_cfg.hpThreshold);
     return 0;
 }

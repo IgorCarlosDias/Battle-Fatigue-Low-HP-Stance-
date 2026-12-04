@@ -2,6 +2,13 @@
 
 All notable changes to **Battle Fatigue (Low HP Stance)** are documented in this file.
 
+## [2.0.1] - 2026-12-04
+
+### Fixed
+- **Boot-order race condition with other `.asi` plugins:** Fixed an issue where `BattleFatigue.asi` could initialize before Unreal Engine finished linking `KoratCharacterLocomotionComponent`'s properties and functions (`hooks=0`), causing the mod not to activate when used alongside other `.asi` plugins (such as *Bigger Beams & Blasts*). The init thread now waits until `LocomotionStateCache` and `SetLocomotionParameterCache` are fully registered before installing hooks.
+
+---
+
 ## [2.0.0] - 2026-12-02
 
 ### Changed
