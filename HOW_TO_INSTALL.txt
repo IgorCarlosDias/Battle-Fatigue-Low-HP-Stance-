@@ -1,12 +1,12 @@
 ====================================================================
-  Battle Fatigue (Low HP Stance) v2.1.0 (Native ASI) - How to Install
+  Battle Fatigue (Low HP Stance) v2.2.0 (Native ASI) - How to Install
 ====================================================================
 
 --------------------------------------------------------------------
   ENGLISH
 --------------------------------------------------------------------
 NO UE4SS REQUIRED!
-v2.1.0 is a standalone native C++ ASI plugin (zero UE4SS dependency).
+v2.2.0 is a standalone native C++ ASI plugin (zero UE4SS dependency).
 
 WHAT YOU NEED:
 - Ultimate ASI Loader (dsound.dll) in SparkingZERO\Binaries\Win64\
@@ -14,7 +14,7 @@ WHAT YOU NEED:
    If you don't have it: https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases)
 
 HOW TO INSTALL:
-1. Open Battle-Fatigue-Low-HP-Stance-v2.1.0.zip.
+1. Open Battle-Fatigue-Low-HP-Stance-v2.2.0.zip.
 2. Copy BattleFatigue.asi and BattleFatigue.ini into:
    SparkingZERO\Binaries\Win64\plugins\
    (Or extract the "SparkingZERO" folder directly into your game root folder.)
@@ -28,7 +28,7 @@ STEAM DECK / STEAMOS:
   PORTUGUÊS (PT-BR)
 --------------------------------------------------------------------
 NÃO PRECISA DE UE4SS!
-A v2.1.0 é um plugin nativo C++ (.asi) independente (zero dependência do UE4SS).
+A v2.2.0 é um plugin nativo C++ (.asi) independente (zero dependência do UE4SS).
 
 O QUE VOCÊ PRECISA:
 - Ultimate ASI Loader (dsound.dll) em SparkingZERO\Binaries\Win64\
@@ -36,7 +36,7 @@ O QUE VOCÊ PRECISA:
    Se não tiver: https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases)
 
 COMO INSTALAR:
-1. Abra o arquivo Battle-Fatigue-Low-HP-Stance-v2.1.0.zip.
+1. Abra o arquivo Battle-Fatigue-Low-HP-Stance-v2.2.0.zip.
 2. Copie BattleFatigue.asi e BattleFatigue.ini para dentro de:
    SparkingZERO\Binaries\Win64\plugins\
    (Ou extraia a pasta "SparkingZERO" direto na pasta raiz do jogo.)
@@ -50,7 +50,7 @@ STEAM DECK / STEAMOS:
   ESPAÑOL
 --------------------------------------------------------------------
 ¡NO REQUIERE UE4SS!
-La v2.1.0 es un plugin nativo en C++ (.asi) independiente (cero dependencia de UE4SS).
+La v2.2.0 es un plugin nativo en C++ (.asi) independiente (cero dependencia de UE4SS).
 
 QUÉ NECESITAS:
 - Ultimate ASI Loader (dsound.dll) en SparkingZERO\Binaries\Win64\
@@ -58,7 +58,7 @@ QUÉ NECESITAS:
    Si no lo tienes: https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases)
 
 CÓMO INSTALAR:
-1. Abre Battle-Fatigue-Low-HP-Stance-v2.1.0.zip.
+1. Abre Battle-Fatigue-Low-HP-Stance-v2.2.0.zip.
 2. Copia BattleFatigue.asi y BattleFatigue.ini dentro de:
    SparkingZERO\Binaries\Win64\plugins\
    (O extrae la carpeta "SparkingZERO" directamente en la carpeta raíz del juego.)

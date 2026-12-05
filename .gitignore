@@ -6,3 +6,5 @@ __pycache__/
 Thumbs.db
 
 *.asi
+native/third_party/
+native/*.o

@@ -2,6 +2,19 @@
 
 All notable changes to **Battle Fatigue (Low HP Stance)** are documented in this file.
 
+## [2.2.0] - 2026-12-05
+
+### Added
+- **Native Pause Menu Integration (`Battle Fatigue` button):** Injects a fully focusable, selectable **`Battle Fatigue`** button directly into the in-battle Pause menu (`WBP_Pause_C`), highlighting in orange with D-Pad / Arrow keys / Mouse and opening our settings menu on confirm (`A` / `Enter` / Click).
+- **Original Responsive In-Game Settings Overlay (DX12 + Dear ImGui):**
+  - Clean *Sparking! ZERO*-inspired dark navy (`#0B101B`) / energy cyan (`#29B6F6`) / golden amber (`#FFB300`) aesthetic — works seamlessly in **Exclusive Fullscreen**, Borderless, and Windowed modes without minimizing the game.
+  - **100% resolution-independent scaling** (`720p`, Steam Deck `800p`, `1080p`, `1440p`, `4K`, and Ultrawide `21:9`/`32:9` aspect-ratio guard) with crisp TrueType (`Segoe UI`) vector typography.
+  - Minimalist pill tabs (`General` | `Fine Tuning`), modern ON/OFF toggle switches, `- / +` numeric steppers with progress bars, dynamic description card, and full Keyboard + Mouse + Gamepad (D-Pad & Left Stick) support.
+  - Also toggleable anytime via **`F6`** (no conflict with BetterfightZ's `F8`), with full input isolation so navigating the overlay never triggers Pause buttons underneath.
+  - Safe **`0.10 s` minimum clamp** on both `Idle Delay` and `Air & Landing Delay` to prevent animation flicker during rapid movement/combos.
+
+---
+
 ## [2.1.0] - 2026-12-04
 
 ### Added

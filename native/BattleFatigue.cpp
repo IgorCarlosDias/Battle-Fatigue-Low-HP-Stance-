@@ -1,4 +1,4 @@
-// Battle Fatigue (Low HP Stance) v2.0.0 - Native C++ ASI Plugin (Zero UE4SS)
+// Battle Fatigue (Low HP Stance) v2.2.0 - Native C++ ASI Plugin (Zero UE4SS)
 // Dragon Ball: Sparking! ZERO (Unreal Engine 5.1.1)
 //
 // 100% Game-Thread driven via direct UFunction::Func swap on KoratCharacterLocomotionComponent.
@@ -9,6 +9,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#include <xinput.h>
+#include "MinHook.h"
+#include "ImGuiOverlay.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -37,7 +40,7 @@ struct Config {
     double maxIdleSpeedSq        = 625.0;
     double maxInputMagnitude     = 0.05;
     double maxInputMagSq         = 0.0025;
-    double idleDelaySec          = 0.08;
+    double idleDelaySec          = 0.10;
     double airTransitionDelaySec = 0.25;
     bool   enableHotkeys         = true;
     bool   enableDevHotkeys      = false;
@@ -94,7 +97,7 @@ static void clearLog() {
     if (!f) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    std::fprintf(f, "=== Battle Fatigue v2.1.0 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
+    std::fprintf(f, "=== Battle Fatigue v2.2.0 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::fclose(f);
 }
@@ -132,8 +135,8 @@ static void loadConfig() {
     g_cfg.maxIdleSpeedSq        = g_cfg.maxIdleSpeed * g_cfg.maxIdleSpeed;
     g_cfg.maxInputMagnitude     = getIniDouble(p, "maxInputMagnitude", 0.05);
     g_cfg.maxInputMagSq         = g_cfg.maxInputMagnitude * g_cfg.maxInputMagnitude;
-    g_cfg.idleDelaySec          = getIniDouble(p, "idleDelaySec", 0.08);
-    g_cfg.airTransitionDelaySec = getIniDouble(p, "airTransitionDelaySec", 0.25);
+    g_cfg.idleDelaySec          = std::max(0.10, getIniDouble(p, "idleDelaySec", 0.10));
+    g_cfg.airTransitionDelaySec = std::max(0.10, getIniDouble(p, "airTransitionDelaySec", 0.25));
     g_cfg.enableHotkeys         = GetPrivateProfileIntA("BattleFatigue", "enableHotkeys", 1, p) != 0;
     g_cfg.enableDevHotkeys      = GetPrivateProfileIntA("BattleFatigue", "enableDevHotkeys", 0, p) != 0;
     g_cfg.profile               = GetPrivateProfileIntA("BattleFatigue", "profile", 0, p) != 0;
@@ -1121,7 +1124,7 @@ static void runThrottledTick(double now, UObject* hintLoco) {
 // Diagnostic Dump (F9 when enableDevHotkeys=1)
 // ============================================================================
 static void dumpDiagnostics() {
-    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.1.0 [F9-hotkey] ==========");
+    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.2.0 [F9-hotkey] ==========");
     writeLog(true, "enabled=%d hookFiredCount=%llu (update=%llu, set=%llu) inValidBattle=%d battleFail=%s",
              g_cfg.enabled ? 1 : 0,
              static_cast<unsigned long long>(g_hookFiredCount),
@@ -1382,346 +1385,386 @@ static void hookSetLocomotion(UObject* context, void* stack, void* result) {
 }
 
 // ============================================================================
-// Exclusive Battle Fatigue Pause Menu (Dark Win32 Overlay, Zero DX12 Hooks)
-// Appears automatically when Start/Pause is pressed in battle (or via F8).
+// Native WBP_Pause_C Button Injection + ImGui DX12 Overlay Bridge
+// Fixes focus/navigation/click on injected USSMenuButton and opens ImGui menu.
 // ============================================================================
-static HWND g_menuHwnd = nullptr;
-static bool g_menuManualToggle = false;
-static bool g_f8Down = false;
-static char g_menuStatus[64] = "Auto-saved to BattleFatigue.ini";
+struct FStringView {
+    const wchar_t* Data;
+    int32_t Num;
+    int32_t Max;
+};
 
-static bool isBattlePaused() {
-    UObject* world = g_activeWorld.load(std::memory_order_acquire);
-    if (!world || !isValidObj(world)) return false;
-    if (!g_schema.pPersistentLevel.valid() || !g_schema.pWorldSettings.valid() || !g_schema.pPauserPlayerState.valid()) {
-        return false;
+struct FTextUE5 {
+    uint8_t Raw[24];
+};
+
+using FnPauseOpen          = void (*)(UObject* pauseMgr, void* a2, void* a3, void* a4);
+using FnMenuButtonDecide   = bool (*)(UObject* menuBtn);
+using FnMenuButtonSetText  = void (*)(UObject* menuBtn, const FTextUE5* text);
+using FnMenuManagerFocus   = void (*)(UObject* menuMgr, UObject* targetBtn);
+using FnMenuButtonActivate = void (*)(UObject* menuBtn);
+
+static FnPauseOpen         oPauseOpen         = nullptr;
+static FnMenuButtonDecide  oMenuButtonDecide  = nullptr;
+static FnMenuButtonSetText pMenuButtonSetText = nullptr;
+static FnMenuManagerFocus  oMenuManagerFocus  = nullptr;
+
+// UMG Reflection cache (resolved lazily on first Pause open)
+static bool     g_umgSchemaReady        = false;
+static UObject* g_clsSSMenuButton       = nullptr;
+static UObject* g_cdoKismetText         = nullptr;
+static UObject* g_fnConvStringToText    = nullptr;
+static UObject* g_fnSetVisibility       = nullptr;
+static UObject* g_fnSetIsEnabled        = nullptr;
+static UObject* g_fnSetNavRuleExplicit  = nullptr;
+static PropInfo g_pWidgetTree;
+static PropInfo g_pVisibility;
+static PropInfo g_pIsFocusable;
+static PropInfo g_pNavigation;
+static PropInfo g_pNavUp;
+static PropInfo g_pNavDown;
+static PropInfo g_pBtnIsActive;
+static PropInfo g_pBtnDisableKeyInput;
+static PropInfo g_pBtnIsDisabled;
+static PropInfo g_pBtnDisableToFocus;
+static PropInfo g_pBtnIgnoreDecide;
+static PropInfo g_pBtnRemoteButton;
+static int32_t  g_offNavRule   = -1;
+static int32_t  g_offNavName   = -1;
+static int32_t  g_offNavWidget = -1;
+static int32_t  g_offSetNavDir   = -1;
+static int32_t  g_offSetNavWgt   = -1;
+static uint16_t g_szSetNav       = 0;
+static bool     g_setNavIsObjPtr = false;
+static bool     g_setNavIsFName  = false;
+
+// Runtime Pause Menu state (100% Game Thread)
+static UObject* g_pauseMgr    = nullptr;
+static UObject* g_pauseWbp    = nullptr;
+static UObject* g_modPauseBtn = nullptr;
+
+static FTextUE5 makeFText(const char* ascii) {
+    FTextUE5 out{};
+    if (!g_cdoKismetText || !g_fnConvStringToText || !g_processEvent || !ascii) return out;
+    wchar_t wbuf[128] = {};
+    size_t len = 0;
+    while (ascii[len] != '\0' && len < 126) {
+        wbuf[len] = static_cast<wchar_t>(static_cast<unsigned char>(ascii[len]));
+        ++len;
     }
-    UObject* pLvl = readPtr(world, g_schema.pPersistentLevel.offset);
-    if (!pLvl || !isValidObj(pLvl)) return false;
-    UObject* ws = readPtr(pLvl, g_schema.pWorldSettings.offset);
-    if (!ws || !isValidObj(ws)) return false;
-    UObject* pauser = readPtr(ws, g_schema.pPauserPlayerState.offset);
-    return pauser != nullptr;
+    wbuf[len] = L'\0';
+
+    uint16_t retOff = *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(g_fnConvStringToText) + OFF_UFUNC_RETURNVALUEOFFSET);
+    if (retOff + sizeof(FTextUE5) > 96) return out;
+    alignas(16) uint8_t buf[96] = {};
+    FStringView fs{ wbuf, static_cast<int32_t>(len + 1), static_cast<int32_t>(len + 1) };
+    *reinterpret_cast<FStringView*>(buf) = fs;
+    g_processEvent(g_cdoKismetText, g_fnConvStringToText, buf);
+    std::memcpy(&out, buf + retOff, sizeof(FTextUE5));
+    return out;
 }
 
-static HWND findGameWindow() {
-    struct EnumCtx { DWORD pid; HWND best; };
-    EnumCtx ctx{ GetCurrentProcessId(), nullptr };
-    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
-        auto* c = reinterpret_cast<EnumCtx*>(lp);
-        if (hwnd == g_menuHwnd || !IsWindowVisible(hwnd)) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        if (pid != c->pid) return TRUE;
-        RECT r{};
-        GetClientRect(hwnd, &r);
-        if ((r.right - r.left) >= 640 && (r.bottom - r.top) >= 360) {
-            c->best = hwnd;
-            return FALSE;
+static void setWidgetVis(UObject* w, uint8_t vis) {
+    if (!isValidObj(w) || !g_fnSetVisibility || !g_processEvent) return;
+    uint8_t buf[16] = { vis };
+    g_processEvent(w, g_fnSetVisibility, buf);
+}
+
+static void setWidgetEnabled(UObject* w, bool en) {
+    if (!isValidObj(w) || !g_fnSetIsEnabled || !g_processEvent) return;
+    uint8_t buf[16] = { en ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0) };
+    g_processEvent(w, g_fnSetIsEnabled, buf);
+}
+
+static void ensureUmgSchema() {
+    if (g_umgSchemaReady) return;
+    g_clsSSMenuButton = findClassByName("SSMenuButton");
+
+    UObject* clsKismetText = findClassByName("KismetTextLibrary");
+    if (clsKismetText) {
+        g_cdoKismetText      = findDefaultObjectOfClass(clsKismetText);
+        g_fnConvStringToText = findFunction(clsKismetText, "Conv_StringToText");
+    }
+    UObject* clsWidget = findClassByName("Widget");
+    if (clsWidget) {
+        g_fnSetVisibility      = findFunction(clsWidget, "SetVisibility");
+        g_fnSetIsEnabled       = findFunction(clsWidget, "SetIsEnabled");
+        g_fnSetNavRuleExplicit = findFunction(clsWidget, "SetNavigationRuleExplicit");
+        g_pVisibility          = findProperty(clsWidget, "Visibility");
+        g_pNavigation          = findProperty(clsWidget, "Navigation");
+        if (g_fnSetNavRuleExplicit) {
+            g_szSetNav = *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(g_fnSetNavRuleExplicit) + OFF_UFUNC_PARMSSIZE);
+            PropInfo pDir = findProperty(g_fnSetNavRuleExplicit, "Direction");
+            PropInfo pWgt = findProperty(g_fnSetNavRuleExplicit, "InWidget");
+            g_offSetNavDir   = pDir.offset;
+            g_offSetNavWgt   = pWgt.offset;
+            g_setNavIsObjPtr = (pWgt.typeName == "ObjectProperty");
+            g_setNavIsFName  = (pWgt.typeName == "NameProperty");
+            writeLog(true, "SetNavExplicit: sz=%u dir=%d(%s) wgt=%d(%s, elemSz=%d)",
+                     g_szSetNav, pDir.offset, pDir.typeName.c_str(),
+                     pWgt.offset, pWgt.typeName.c_str(), pWgt.elemSize);
         }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&ctx));
-    return ctx.best;
-}
-
-enum MenuBtnId {
-    BTN_NONE = 0,
-    BTN_ENABLED,
-    BTN_HP_MINUS,
-    BTN_HP_PLUS,
-    BTN_HP_10K,
-    BTN_HP_15K,
-    BTN_HP_20K,
-    BTN_P1,
-    BTN_P2,
-    BTN_MIDAIR,
-    BTN_IDLE_MINUS,
-    BTN_IDLE_PLUS,
-    BTN_AIR_MINUS,
-    BTN_AIR_PLUS,
-    BTN_F7,
-    BTN_RESET
-};
-
-struct MenuHitBox {
-    RECT rc;
-    MenuBtnId id;
-};
-
-static std::vector<MenuHitBox> g_hitBoxes;
-static MenuBtnId g_hoverBtn = BTN_NONE;
-static HFONT g_fontTitle = nullptr;
-static HFONT g_fontBody  = nullptr;
-static HFONT g_fontSmall = nullptr;
-
-static void drawRoundedBox(HDC hdc, RECT rc, COLORREF fill, COLORREF border, int radius = 6) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ oldB = SelectObject(hdc, br);
-    HGDIOBJ oldP = SelectObject(hdc, pen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, oldB);
-    SelectObject(hdc, oldP);
-    DeleteObject(br);
-    DeleteObject(pen);
-}
-
-static void drawButton(HDC hdc, RECT rc, const char* text, MenuBtnId id, COLORREF fill, COLORREF hoverFill, COLORREF textCol) {
-    g_hitBoxes.push_back({ rc, id });
-    bool hov = (g_hoverBtn == id);
-    drawRoundedBox(hdc, rc, hov ? hoverFill : fill, hov ? RGB(245, 158, 11) : RGB(51, 65, 85), 6);
-    SetTextColor(hdc, textCol);
-    SelectObject(hdc, g_fontSmall);
-    DrawTextA(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-}
-
-static void paintMenu(HWND hwnd) {
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(hwnd, &ps);
-    RECT client{};
-    GetClientRect(hwnd, &client);
-
-    HDC memDC = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, client.right, client.bottom);
-    HGDIOBJ oldBmp = SelectObject(memDC, bmp);
-
-    g_hitBoxes.clear();
-    SetBkMode(memDC, TRANSPARENT);
-
-    // Card background + border
-    drawRoundedBox(memDC, client, RGB(16, 21, 34), RGB(56, 72, 102), 10);
-
-    // Header bar + orange/gold accent
-    RECT hdr{ 1, 1, client.right - 1, 46 };
-    HBRUSH hdrBr = CreateSolidBrush(RGB(24, 32, 52));
-    FillRect(memDC, &hdr, hdrBr);
-    DeleteObject(hdrBr);
-
-    RECT accent{ 1, 1, client.right - 1, 5 };
-    HBRUSH accBr = CreateSolidBrush(RGB(245, 158, 11));
-    FillRect(memDC, &accent, accBr);
-    DeleteObject(accBr);
-
-    SelectObject(memDC, g_fontTitle);
-    SetTextColor(memDC, RGB(248, 250, 252));
-    RECT titleRc{ 14, 10, client.right - 14, 42 };
-    DrawTextA(memDC, "BATTLE FATIGUE  v2.1", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    int y = 58;
-    const int W = client.right;
-    const int rowH = 32;
-
-    auto drawToggleRow = [&](const char* label, bool val, MenuBtnId id) {
-        SelectObject(memDC, g_fontBody);
-        SetTextColor(memDC, RGB(226, 232, 240));
-        RECT lr{ 14, y, W - 90, y + rowH };
-        DrawTextA(memDC, label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        RECT br{ W - 78, y + 4, W - 14, y + rowH - 4 };
-        COLORREF bg  = val ? RGB(22, 163, 74) : RGB(71, 85, 105);
-        COLORREF hov = val ? RGB(34, 197, 94) : RGB(100, 116, 139);
-        drawButton(memDC, br, val ? "ON" : "OFF", id, bg, hov, RGB(255, 255, 255));
-        y += rowH + 4;
-    };
-
-    auto drawStepperRow = [&](const char* label, const char* valText, MenuBtnId minusId, MenuBtnId plusId) {
-        SelectObject(memDC, g_fontBody);
-        SetTextColor(memDC, RGB(226, 232, 240));
-        RECT lr{ 14, y, W - 155, y + rowH };
-        DrawTextA(memDC, label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        RECT mRc{ W - 148, y + 4, W - 120, y + rowH - 4 };
-        RECT vRc{ W - 118, y + 4, W - 44,  y + rowH - 4 };
-        RECT pRc{ W - 42,  y + 4, W - 14,  y + rowH - 4 };
-        drawButton(memDC, mRc, "-", minusId, RGB(30, 41, 59), RGB(51, 65, 85), RGB(248, 250, 252));
-        SelectObject(memDC, g_fontSmall);
-        SetTextColor(memDC, RGB(245, 158, 11));
-        DrawTextA(memDC, valText, -1, &vRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        drawButton(memDC, pRc, "+", plusId, RGB(30, 41, 59), RGB(51, 65, 85), RGB(248, 250, 252));
-        y += rowH + 4;
-    };
-
-    char valBuf[48] = {};
-
-    drawToggleRow("Enable Mod (F7)", g_cfg.enabled, BTN_ENABLED);
-
-    std::snprintf(valBuf, sizeof(valBuf), "%.0f HP", g_cfg.hpThreshold);
-    drawStepperRow("HP Threshold", valBuf, BTN_HP_MINUS, BTN_HP_PLUS);
-
-    // Quick HP presets
-    {
-        int bw = (W - 40) / 3;
-        drawButton(memDC, { 14, y, 14 + bw, y + 24 }, "10k (Red)", BTN_HP_10K, RGB(30, 41, 59), RGB(51, 65, 85), RGB(226, 232, 240));
-        drawButton(memDC, { 20 + bw, y, 20 + bw * 2, y + 24 }, "15k HP", BTN_HP_15K, RGB(30, 41, 59), RGB(51, 65, 85), RGB(226, 232, 240));
-        drawButton(memDC, { 26 + bw * 2, y, W - 14, y + 24 }, "20k HP", BTN_HP_20K, RGB(30, 41, 59), RGB(51, 65, 85), RGB(226, 232, 240));
-        y += 32;
+    }
+    if (g_clsSSMenuButton) {
+        g_pBtnIsActive        = findProperty(g_clsSSMenuButton, "bIsActive");
+        g_pBtnDisableKeyInput = findProperty(g_clsSSMenuButton, "bIsDisableKeyInput");
+        g_pBtnIsDisabled      = findProperty(g_clsSSMenuButton, "bIsDisabled");
+        g_pBtnDisableToFocus  = findProperty(g_clsSSMenuButton, "DisableToFocus");
+        g_pBtnIgnoreDecide    = findProperty(g_clsSSMenuButton, "bIgnoreDecide");
+        g_pBtnRemoteButton    = findProperty(g_clsSSMenuButton, "RemoteButton");
+    }
+    UObject* clsWidgetNav = findClassByName("WidgetNavigation");
+    if (clsWidgetNav) {
+        g_pNavUp   = findProperty(clsWidgetNav, "Up");
+        g_pNavDown = findProperty(clsWidgetNav, "Down");
+        if (g_pNavUp.valid() && g_pNavUp.innerStruct) {
+            g_offNavRule   = findProperty(g_pNavUp.innerStruct, "Rule").offset;
+            g_offNavName   = findProperty(g_pNavUp.innerStruct, "WidgetToFocus").offset;
+            g_offNavWidget = findProperty(g_pNavUp.innerStruct, "Widget").offset;
+        }
+    }
+    UObject* clsUserWidget = findClassByName("UserWidget");
+    if (clsUserWidget) {
+        g_pWidgetTree  = findProperty(clsUserWidget, "WidgetTree");
+        g_pIsFocusable = findProperty(clsUserWidget, "bIsFocusable");
     }
 
-    drawToggleRow("Player 1", g_cfg.enablePlayer1, BTN_P1);
-    drawToggleRow("Player 2 / CPU", g_cfg.enablePlayer2, BTN_P2);
-    drawToggleRow("Mid-Air Stance", !g_cfg.groundOnly, BTN_MIDAIR);
-
-    std::snprintf(valBuf, sizeof(valBuf), "%.2f s", g_cfg.idleDelaySec);
-    drawStepperRow("Idle Delay", valBuf, BTN_IDLE_MINUS, BTN_IDLE_PLUS);
-
-    std::snprintf(valBuf, sizeof(valBuf), "%.2f s", g_cfg.airTransitionDelaySec);
-    drawStepperRow("Air Delay", valBuf, BTN_AIR_MINUS, BTN_AIR_PLUS);
-
-    drawToggleRow("F7 Live Hotkey", g_cfg.enableHotkeys, BTN_F7);
-
-    y += 4;
-    drawButton(memDC, { 14, y, W - 14, y + 28 }, "Reset Defaults", BTN_RESET, RGB(51, 65, 85), RGB(71, 85, 105), RGB(248, 250, 252));
-    y += 34;
-
-    SelectObject(memDC, g_fontSmall);
-    SetTextColor(memDC, RGB(148, 163, 184));
-    RECT stRc{ 14, y, W - 14, y + 20 };
-    DrawTextA(memDC, g_menuStatus, -1, &stRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    BitBlt(hdc, 0, 0, client.right, client.bottom, memDC, 0, 0, SRCCOPY);
-    SelectObject(memDC, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memDC);
-    EndPaint(hwnd, &ps);
+    g_umgSchemaReady = true;
+    writeLog(true, "UMG Pause schema: Btn=%p NavOff=%d Up=%d Down=%d (Rule=%d Name=%d Weak=%d)",
+             g_clsSSMenuButton, g_pNavigation.offset, g_pNavUp.offset, g_pNavDown.offset,
+             g_offNavRule, g_offNavName, g_offNavWidget);
 }
 
-static MenuBtnId hitTestMenu(int x, int y) {
-    POINT pt{ x, y };
-    for (const auto& hb : g_hitBoxes) {
-        if (PtInRect(&hb.rc, pt)) return hb.id;
-    }
-    return BTN_NONE;
-}
+static void injectPauseButton(UObject* pauseMgr) {
+    ensureUmgSchema();
+    if (!g_objObjects || !g_clsSSMenuButton || !g_pWidgetTree.valid()) return;
 
-static void handleMenuClick(MenuBtnId id) {
-    if (id == BTN_NONE) return;
-    switch (id) {
-        case BTN_ENABLED:    g_cfg.enabled = !g_cfg.enabled; break;
-        case BTN_HP_MINUS:   g_cfg.hpThreshold = (g_cfg.hpThreshold > 1000.0) ? (g_cfg.hpThreshold - 1000.0) : 1000.0; break;
-        case BTN_HP_PLUS:    g_cfg.hpThreshold = (g_cfg.hpThreshold < 50000.0) ? (g_cfg.hpThreshold + 1000.0) : 50000.0; break;
-        case BTN_HP_10K:     g_cfg.hpThreshold = 10000.0; break;
-        case BTN_HP_15K:     g_cfg.hpThreshold = 15000.0; break;
-        case BTN_HP_20K:     g_cfg.hpThreshold = 20000.0; break;
-        case BTN_P1:         g_cfg.enablePlayer1 = !g_cfg.enablePlayer1; break;
-        case BTN_P2:         g_cfg.enablePlayer2 = !g_cfg.enablePlayer2; break;
-        case BTN_MIDAIR:     g_cfg.groundOnly = !g_cfg.groundOnly; break;
-        case BTN_IDLE_MINUS: g_cfg.idleDelaySec = (g_cfg.idleDelaySec > 0.02) ? (g_cfg.idleDelaySec - 0.02) : 0.0; break;
-        case BTN_IDLE_PLUS:  g_cfg.idleDelaySec = (g_cfg.idleDelaySec < 0.38) ? (g_cfg.idleDelaySec + 0.02) : 0.40; break;
-        case BTN_AIR_MINUS:  g_cfg.airTransitionDelaySec = (g_cfg.airTransitionDelaySec > 0.10) ? (g_cfg.airTransitionDelaySec - 0.05) : 0.05; break;
-        case BTN_AIR_PLUS:   g_cfg.airTransitionDelaySec = (g_cfg.airTransitionDelaySec < 0.55) ? (g_cfg.airTransitionDelaySec + 0.05) : 0.60; break;
-        case BTN_F7:         g_cfg.enableHotkeys = !g_cfg.enableHotkeys; break;
-        case BTN_RESET:
-            g_cfg.enabled = true;
-            g_cfg.hpThreshold = 10000.0;
-            g_cfg.enablePlayer1 = true;
-            g_cfg.enablePlayer2 = true;
-            g_cfg.groundOnly = false;
-            g_cfg.idleDelaySec = 0.08;
-            g_cfg.airTransitionDelaySec = 0.25;
-            g_cfg.enableHotkeys = true;
+    // Locate the active WBP_Pause_C instance
+    UObject* pauseWbp = nullptr;
+    int32_t n = g_objObjects->NumElements;
+    for (int32_t i = n - 1; i >= 0; --i) {
+        UObject* o = g_objObjects->getObject(i);
+        if (!o || !isValidObj(o) || o->NamePrivate.Number == 0) continue;
+        if (getObjectName(o) == "WBP_Pause_C" &&
+            o->ClassPrivate && getObjectName(o->ClassPrivate) == "WBP_Pause_C") {
+            pauseWbp = o;
             break;
-        default: return;
+        }
     }
-    saveConfig();
-    std::snprintf(g_menuStatus, sizeof(g_menuStatus), "Saved! (F8 = toggle menu)");
-    if (g_menuHwnd) InvalidateRect(g_menuHwnd, nullptr, FALSE);
+    if (!pauseWbp) return;
+
+    if (pauseWbp != g_pauseWbp) {
+        g_modPauseBtn = nullptr;
+        BFOverlay::closeMenu();
+    }
+
+    UObject* tree = readPtr(pauseWbp, g_pWidgetTree.offset);
+    if (!isValidObj(tree)) return;
+
+    // Collect all USSMenuButton widgets inside WBP_Pause_C
+    UObject* targetBtn = isValidObj(g_modPauseBtn) ? g_modPauseBtn : nullptr;
+    UObject* retryBtn = nullptr;
+    UObject* trainBtn = nullptr;
+    UObject* cmdBtn   = nullptr;
+
+    for (int32_t i = 0; i < n; ++i) {
+        UObject* w = g_objObjects->getObject(i);
+        if (!w || !isValidObj(w) || w->OuterPrivate != tree) continue;
+        if (!isA(w, g_clsSSMenuButton)) continue;
+        std::string bn = getObjectName(w);
+        uint8_t vis = g_pVisibility.valid() ? readU8(w, g_pVisibility.offset) : 0;
+        if (bn == "RetryButton")           retryBtn = w;
+        if (bn == "TrainingSettingButton") trainBtn = w;
+        if (bn == "CommandListButton")     cmdBtn   = w;
+        if (!targetBtn && vis != 0) {
+            targetBtn = w;
+        }
+    }
+    if (!targetBtn) return;
+
+    UObject* aboveBtn = (retryBtn && g_pVisibility.valid() && readU8(retryBtn, g_pVisibility.offset) == 0) ? retryBtn : nullptr;
+    UObject* belowBtn = (trainBtn && g_pVisibility.valid() && readU8(trainBtn, g_pVisibility.offset) == 0) ? trainBtn
+                      : ((cmdBtn && g_pVisibility.valid() && readU8(cmdBtn, g_pVisibility.offset) == 0) ? cmdBtn : nullptr);
+
+    // Log BEFORE state of SSMenuButton internal flags on RetryButton vs targetBtn
+    if (targetBtn != g_modPauseBtn) {
+        auto logBtnFlags = [&](UObject* b, const char* tag) {
+            if (!isValidObj(b)) return;
+            int act  = g_pBtnIsActive.valid()        ? (readBoolProp(b, g_pBtnIsActive) ? 1 : 0) : -1;
+            int dki  = g_pBtnDisableKeyInput.valid() ? (readBoolProp(b, g_pBtnDisableKeyInput) ? 1 : 0) : -1;
+            int dis  = g_pBtnIsDisabled.valid()      ? (readBoolProp(b, g_pBtnIsDisabled) ? 1 : 0) : -1;
+            int dtf  = g_pBtnDisableToFocus.valid()  ? (readBoolProp(b, g_pBtnDisableToFocus) ? 1 : 0) : -1;
+            int igd  = g_pBtnIgnoreDecide.valid()    ? (readBoolProp(b, g_pBtnIgnoreDecide) ? 1 : 0) : -1;
+            UObject* rb = g_pBtnRemoteButton.valid() ? readPtr(b, g_pBtnRemoteButton.offset) : nullptr;
+            writeLog(true, "BtnFlags[%s] %s: active=%d disKey=%d disabled=%d disFocus=%d ignDecide=%d remote=%p",
+                     tag, getObjectName(b).c_str(), act, dki, dis, dtf, igd, rb);
+        };
+        logBtnFlags(aboveBtn,  "retry");
+        logBtnFlags(targetBtn, "mod_before");
+    }
+
+    // Set label, make visible & enabled, and call SSMenuButton's native Activate/Show vtable method (+0x4B8)
+    // (Exact sequence SSPauseManager::open executes for every enabled Pause button)
+    if (pMenuButtonSetText) {
+        FTextUE5 ft = makeFText("Battle Fatigue");
+        pMenuButtonSetText(targetBtn, &ft);
+    }
+    setWidgetVis(targetBtn, 0 /* Visible */);
+    setWidgetEnabled(targetBtn, true);
+    if (g_pIsFocusable.valid())        writeBoolProp(targetBtn, g_pIsFocusable, true);
+    if (g_pBtnDisableKeyInput.valid()) writeBoolProp(targetBtn, g_pBtnDisableKeyInput, false);
+    if (g_pBtnIsDisabled.valid())      writeBoolProp(targetBtn, g_pBtnIsDisabled, false);
+    if (g_pBtnDisableToFocus.valid())  writeBoolProp(targetBtn, g_pBtnDisableToFocus, false);
+    if (g_pBtnIgnoreDecide.valid())    writeBoolProp(targetBtn, g_pBtnIgnoreDecide, false);
+
+    if (targetBtn->VTable && targetBtn->VTable[0x4B8 / sizeof(void*)]) {
+        auto fnActivate = reinterpret_cast<FnMenuButtonActivate>(targetBtn->VTable[0x4B8 / sizeof(void*)]);
+        fnActivate(targetBtn);
+    }
+
+    if (targetBtn != g_modPauseBtn) {
+        int actAfter = g_pBtnIsActive.valid() ? (readBoolProp(targetBtn, g_pBtnIsActive) ? 1 : 0) : -1;
+        writeLog(true, "BtnActivate[%s] active_after=%d", getObjectName(targetBtn).c_str(), actAfter);
+    }
+
+    // Safely patch existing UWidgetNavigation Up/Down data directly in memory (zero NewObject/ProcessEvent crash)
+    auto patchNavData = [&](UObject* fromBtn, bool isDown, UObject* toBtn) -> bool {
+        if (!isValidObj(fromBtn) || !isValidObj(toBtn) || !g_pNavigation.valid()) return false;
+        UObject* navObj = readPtr(fromBtn, g_pNavigation.offset);
+        if (!isValidObj(navObj)) return false;
+        const PropInfo& dirProp = isDown ? g_pNavDown : g_pNavUp;
+        if (!dirProp.valid() || g_offNavRule < 0 || g_offNavName < 0) return false;
+        uint8_t* data = reinterpret_cast<uint8_t*>(navObj) + dirProp.offset;
+        data[g_offNavRule] = 1; // EUINavigationRule::Explicit
+        *reinterpret_cast<FName*>(data + g_offNavName) = toBtn->NamePrivate;
+        if (g_offNavWidget >= 0 && g_objObjects) {
+            FUObjectItem* item = g_objObjects->getItem(toBtn->InternalIndex);
+            if (item) {
+                int32_t* weak = reinterpret_cast<int32_t*>(data + g_offNavWidget);
+                weak[0] = toBtn->InternalIndex;
+                weak[1] = item->SerialNumber;
+            }
+        }
+        return true;
+    };
+
+    // Call UWidget::SetNavigationRuleExplicit using reflection-verified param type & offsets
+    auto callSetNavExplicit = [&](UObject* fromBtn, uint8_t dir /* 2=Up, 3=Down */, UObject* toBtn) -> bool {
+        if (!isValidObj(fromBtn) || !isValidObj(toBtn) || !g_fnSetNavRuleExplicit || !g_processEvent) return false;
+        if (g_offSetNavDir < 0 || g_offSetNavWgt < 0 || g_szSetNav == 0 || g_szSetNav > 64) return false;
+        if (!g_setNavIsObjPtr && !g_setNavIsFName) return false;
+        alignas(16) uint8_t buf[64] = {};
+        buf[g_offSetNavDir] = dir;
+        if (g_setNavIsObjPtr) {
+            *reinterpret_cast<UObject**>(buf + g_offSetNavWgt) = toBtn;
+        } else {
+            *reinterpret_cast<FName*>(buf + g_offSetNavWgt) = toBtn->NamePrivate;
+        }
+        g_processEvent(fromBtn, g_fnSetNavRuleExplicit, buf);
+        return true;
+    };
+
+    int links = 0;
+    if (aboveBtn) {
+        if (callSetNavExplicit(aboveBtn,  3, targetBtn) || patchNavData(aboveBtn,  true,  targetBtn)) ++links;
+        if (callSetNavExplicit(targetBtn, 2, aboveBtn)  || patchNavData(targetBtn, false, aboveBtn))  ++links;
+    }
+    if (belowBtn) {
+        if (callSetNavExplicit(targetBtn, 3, belowBtn)  || patchNavData(targetBtn, true,  belowBtn))  ++links;
+        if (callSetNavExplicit(belowBtn,  2, targetBtn) || patchNavData(belowBtn,  false, targetBtn)) ++links;
+    }
+
+    if (targetBtn != g_modPauseBtn) {
+        writeLog(true, "Injected focusable 'Battle Fatigue' on %s (links=%d/4, above=%s, below=%s)",
+                 getObjectName(targetBtn).c_str(), links,
+                 aboveBtn ? getObjectName(aboveBtn).c_str() : "<none>",
+                 belowBtn ? getObjectName(belowBtn).c_str() : "<none>");
+    }
+
+    g_pauseMgr    = pauseMgr;
+    g_pauseWbp    = pauseWbp;
+    g_modPauseBtn = targetBtn;
 }
 
-static LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-        case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE; // Click buttons without stealing focus from Sparking! ZERO
-        case WM_PAINT:
-            paintMenu(hwnd);
-            return 0;
-        case WM_MOUSEMOVE: {
-            MenuBtnId h = hitTestMenu(static_cast<int>(static_cast<short>(LOWORD(lp))),
-                                      static_cast<int>(static_cast<short>(HIWORD(lp))));
-            if (h != g_hoverBtn) {
-                g_hoverBtn = h;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        case WM_LBUTTONDOWN: {
-            MenuBtnId id = hitTestMenu(static_cast<int>(static_cast<short>(LOWORD(lp))),
-                                       static_cast<int>(static_cast<short>(HIWORD(lp))));
-            handleMenuClick(id);
-            return 0;
-        }
-        case WM_TIMER: {
-            if (g_shuttingDown.load(std::memory_order_acquire)) {
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-            if (f8 && !g_f8Down) g_menuManualToggle = !g_menuManualToggle;
-            g_f8Down = f8;
-
-            HWND gameHwnd = findGameWindow();
-            bool gameFocused = (gameHwnd != nullptr && GetForegroundWindow() == gameHwnd);
-            bool shouldShow = gameFocused && (isBattlePaused() || g_menuManualToggle);
-            bool isVis = IsWindowVisible(hwnd) != FALSE;
-
-            if (shouldShow) {
-                RECT gr{};
-                GetWindowRect(gameHwnd, &gr);
-                const int panelW = 310;
-                const int panelH = 445;
-                int px = gr.right - panelW - 28;
-                int py = gr.top + 85;
-                SetWindowPos(hwnd, HWND_TOPMOST, px, py, panelW, panelH,
-                             SWP_NOACTIVATE | (isVis ? 0 : SWP_SHOWWINDOW));
-                if (!isVis) InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (isVis) {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-            return 0;
-        }
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            return 0;
-        default:
-            return DefWindowProcA(hwnd, msg, wp, lp);
+static void hkPauseOpen(UObject* pauseMgr, void* a2, void* a3, void* a4) {
+    if (oPauseOpen) oPauseOpen(pauseMgr, a2, a3, a4);
+    if (isValidObj(pauseMgr)) {
+        injectPauseButton(pauseMgr);
     }
 }
 
-static DWORD WINAPI uiThread(LPVOID) {
-    WNDCLASSEXA wc{};
-    wc.cbSize        = sizeof(wc);
-    wc.lpfnWndProc   = menuWndProc;
-    wc.hInstance     = g_selfModule;
-    wc.hCursor       = LoadCursorA(nullptr, IDC_ARROW);
-    wc.lpszClassName = "BattleFatiguePauseMenuWnd";
-    RegisterClassExA(&wc);
+static void hkMenuManagerFocus(UObject* menuMgr, UObject* targetBtn) {
+    if (oMenuManagerFocus) oMenuManagerFocus(menuMgr, targetBtn);
+}
 
-    g_fontTitle = CreateFontA(19, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-    g_fontBody  = CreateFontA(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-    g_fontSmall = CreateFontA(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+static bool hkMenuButtonDecide(UObject* menuBtn) {
+    if (BFOverlay::isMenuOpen()) return false; // Block underlying Pause buttons while ImGui menu is open
+    if (isValidObj(menuBtn) && menuBtn == g_modPauseBtn) {
+        writeLog(true, "Battle Fatigue pause button decided -> opening ImGui overlay!");
+        BFOverlay::openMenu();
+        return true;
+    }
+    return oMenuButtonDecide ? oMenuButtonDecide(menuBtn) : false;
+}
 
-    g_menuHwnd = CreateWindowExA(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        wc.lpszClassName, "Battle Fatigue Settings",
-        WS_POPUP | WS_CLIPCHILDREN,
-        100, 100, 310, 445,
-        nullptr, nullptr, g_selfModule, nullptr);
+static void installPauseMenuHooks() {
+    uint8_t* text = nullptr;
+    size_t textSize = 0;
+    if (!getTextSection(text, textSize)) return;
 
-    if (!g_menuHwnd) return 1;
-    SetTimer(g_menuHwnd, 1, 80, nullptr);
+    static const uint8_t patPauseOpen[] = {
+        0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x10, 0xFF, 0xFF, 0xFF,
+        0x48, 0x81, 0xEC, 0xF0, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x01, 0x48, 0x8B
+    };
+    static const uint8_t patBtnDecide[] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xB2, 0x01, 0x48, 0x8B, 0xD9, 0xE8, 0xE0, 0x9B, 0x04, 0x00
+    };
+    static const uint8_t patBtnSetText[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0xDA,
+        0x48, 0x8B, 0x89, 0x78, 0x04, 0x00, 0x00, 0x48
+    };
+    static const uint8_t patMenuFocus[] = {
+        0x48, 0x85, 0xD2, 0x0F, 0x84, 0xB3, 0x00, 0x00, 0x00, 0x57, 0x48, 0x83, 0xEC, 0x20
+    };
 
-    MSG msg{};
-    while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+    uint8_t* addrPauseOpen  = findPattern(text, textSize, patPauseOpen,  "xxxxxxxxxxxxxxxxxxxxxxxx");
+    uint8_t* addrBtnDecide  = findPattern(text, textSize, patBtnDecide,  "xxxxxxxxxxxxxxxx");
+    uint8_t* addrBtnSetText = findPattern(text, textSize, patBtnSetText, "xxxxxxxxxxxxxxxxxxxxxxxx");
+    uint8_t* addrMenuFocus  = findPattern(text, textSize, patMenuFocus,  "xxxxxxxxxxxxxx");
+
+    pMenuButtonSetText = reinterpret_cast<FnMenuButtonSetText>(addrBtnSetText);
+
+    if (MH_Initialize() != MH_OK) {
+        writeLog(true, "WARN: MH_Initialize failed");
+        return;
+    }
+    if (addrPauseOpen) {
+        MH_CreateHook(addrPauseOpen, reinterpret_cast<void*>(&hkPauseOpen), reinterpret_cast<void**>(&oPauseOpen));
+    }
+    if (addrBtnDecide) {
+        MH_CreateHook(addrBtnDecide, reinterpret_cast<void*>(&hkMenuButtonDecide), reinterpret_cast<void**>(&oMenuButtonDecide));
+    }
+    if (addrMenuFocus) {
+        MH_CreateHook(addrMenuFocus, reinterpret_cast<void*>(&hkMenuManagerFocus), reinterpret_cast<void**>(&oMenuManagerFocus));
     }
 
-    if (g_fontTitle) DeleteObject(g_fontTitle);
-    if (g_fontBody)  DeleteObject(g_fontBody);
-    if (g_fontSmall) DeleteObject(g_fontSmall);
-    return 0;
+    BFOverlay::ConfigBridge bridge{
+        &g_cfg.enabled,
+        &g_cfg.hpThreshold,
+        &g_cfg.enablePlayer1,
+        &g_cfg.enablePlayer2,
+        &g_cfg.groundOnly,
+        &g_cfg.idleDelaySec,
+        &g_cfg.airTransitionDelaySec,
+        &g_cfg.enableHotkeys,
+        &saveConfig,
+        &writeLog
+    };
+    BFOverlay::installDX12Hooks(bridge);
+
+    MH_EnableHook(MH_ALL_HOOKS);
+    writeLog(true, "Pause + DX12 ImGui hooks ready (PauseOpen=%p, BtnDecide=%p, SetText=%p)",
+             addrPauseOpen, addrBtnDecide, addrBtnSetText);
 }
 
 // ============================================================================
@@ -1736,7 +1779,7 @@ static DWORD WINAPI initThread(LPVOID) {
     loadConfig();
     clearLog();
 
-    writeLog(true, "BattleFatigue v2.1.0 Native ASI starting...");
+    writeLog(true, "BattleFatigue v2.2.0 Native ASI starting...");
 
     if (!resolveEngineGlobals()) {
         writeLog(true, "ERROR: Failed to resolve UE5 globals (GUObjectArray=%p, FNamePool=%p, ProcessEvent=%p)",
@@ -1839,11 +1882,10 @@ static DWORD WINAPI initThread(LPVOID) {
                  g_schema.fnSetCache, reinterpret_cast<void*>(g_schema.origSetFn));
     }
 
-    writeLog(true, "BattleFatigue v2.1.0 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
-             hooked, g_cfg.enabled ? 1 : 0, g_cfg.hpThreshold);
+    installPauseMenuHooks();
 
-    HANDLE hUi = CreateThread(nullptr, 0, uiThread, nullptr, 0, nullptr);
-    if (hUi) CloseHandle(hUi);
+    writeLog(true, "BattleFatigue v2.2.0 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
+             hooked, g_cfg.enabled ? 1 : 0, g_cfg.hpThreshold);
     return 0;
 }
 
@@ -1857,6 +1899,9 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         if (h) CloseHandle(h);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         g_shuttingDown.store(true, std::memory_order_release);
+        BFOverlay::shutdown();
+        MH_DisableHook(MH_ALL_HOOKS);
+        MH_Uninitialize();
         // Restore original UFunction::Func pointers cleanly on unload
         if (g_schema.fnUpdateCache && g_schema.origUpdateFn) {
             auto** slot = reinterpret_cast<PVOID*>(reinterpret_cast<uint8_t*>(g_schema.fnUpdateCache) + OFF_UFUNC_FUNC);
