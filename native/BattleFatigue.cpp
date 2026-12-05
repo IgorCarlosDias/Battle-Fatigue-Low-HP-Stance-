@@ -1,4 +1,4 @@
-// Battle Fatigue (Low HP Stance) v2.2.0 - Native C++ ASI Plugin (Zero UE4SS)
+// Battle Fatigue (Low HP Stance) v2.2.1 - Native C++ ASI Plugin (Zero UE4SS)
 // Dragon Ball: Sparking! ZERO (Unreal Engine 5.1.1)
 //
 // 100% Game-Thread driven via direct UFunction::Func swap on KoratCharacterLocomotionComponent.
@@ -97,7 +97,7 @@ static void clearLog() {
     if (!f) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    std::fprintf(f, "=== Battle Fatigue v2.2.0 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
+    std::fprintf(f, "=== Battle Fatigue v2.2.1 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::fclose(f);
 }
@@ -1124,7 +1124,7 @@ static void runThrottledTick(double now, UObject* hintLoco) {
 // Diagnostic Dump (F9 when enableDevHotkeys=1)
 // ============================================================================
 static void dumpDiagnostics() {
-    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.2.0 [F9-hotkey] ==========");
+    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.2.1 [F9-hotkey] ==========");
     writeLog(true, "enabled=%d hookFiredCount=%llu (update=%llu, set=%llu) inValidBattle=%d battleFail=%s",
              g_cfg.enabled ? 1 : 0,
              static_cast<unsigned long long>(g_hookFiredCount),
@@ -1416,27 +1416,14 @@ static UObject* g_cdoKismetText         = nullptr;
 static UObject* g_fnConvStringToText    = nullptr;
 static UObject* g_fnSetVisibility       = nullptr;
 static UObject* g_fnSetIsEnabled        = nullptr;
-static UObject* g_fnSetNavRuleExplicit  = nullptr;
 static PropInfo g_pWidgetTree;
 static PropInfo g_pVisibility;
 static PropInfo g_pIsFocusable;
-static PropInfo g_pNavigation;
-static PropInfo g_pNavUp;
-static PropInfo g_pNavDown;
 static PropInfo g_pBtnIsActive;
 static PropInfo g_pBtnDisableKeyInput;
 static PropInfo g_pBtnIsDisabled;
 static PropInfo g_pBtnDisableToFocus;
 static PropInfo g_pBtnIgnoreDecide;
-static PropInfo g_pBtnRemoteButton;
-static int32_t  g_offNavRule   = -1;
-static int32_t  g_offNavName   = -1;
-static int32_t  g_offNavWidget = -1;
-static int32_t  g_offSetNavDir   = -1;
-static int32_t  g_offSetNavWgt   = -1;
-static uint16_t g_szSetNav       = 0;
-static bool     g_setNavIsObjPtr = false;
-static bool     g_setNavIsFName  = false;
 
 // Runtime Pause Menu state (100% Game Thread)
 static UObject* g_pauseMgr    = nullptr;
@@ -1487,23 +1474,9 @@ static void ensureUmgSchema() {
     }
     UObject* clsWidget = findClassByName("Widget");
     if (clsWidget) {
-        g_fnSetVisibility      = findFunction(clsWidget, "SetVisibility");
-        g_fnSetIsEnabled       = findFunction(clsWidget, "SetIsEnabled");
-        g_fnSetNavRuleExplicit = findFunction(clsWidget, "SetNavigationRuleExplicit");
-        g_pVisibility          = findProperty(clsWidget, "Visibility");
-        g_pNavigation          = findProperty(clsWidget, "Navigation");
-        if (g_fnSetNavRuleExplicit) {
-            g_szSetNav = *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(g_fnSetNavRuleExplicit) + OFF_UFUNC_PARMSSIZE);
-            PropInfo pDir = findProperty(g_fnSetNavRuleExplicit, "Direction");
-            PropInfo pWgt = findProperty(g_fnSetNavRuleExplicit, "InWidget");
-            g_offSetNavDir   = pDir.offset;
-            g_offSetNavWgt   = pWgt.offset;
-            g_setNavIsObjPtr = (pWgt.typeName == "ObjectProperty");
-            g_setNavIsFName  = (pWgt.typeName == "NameProperty");
-            writeLog(true, "SetNavExplicit: sz=%u dir=%d(%s) wgt=%d(%s, elemSz=%d)",
-                     g_szSetNav, pDir.offset, pDir.typeName.c_str(),
-                     pWgt.offset, pWgt.typeName.c_str(), pWgt.elemSize);
-        }
+        g_fnSetVisibility = findFunction(clsWidget, "SetVisibility");
+        g_fnSetIsEnabled  = findFunction(clsWidget, "SetIsEnabled");
+        g_pVisibility     = findProperty(clsWidget, "Visibility");
     }
     if (g_clsSSMenuButton) {
         g_pBtnIsActive        = findProperty(g_clsSSMenuButton, "bIsActive");
@@ -1511,17 +1484,6 @@ static void ensureUmgSchema() {
         g_pBtnIsDisabled      = findProperty(g_clsSSMenuButton, "bIsDisabled");
         g_pBtnDisableToFocus  = findProperty(g_clsSSMenuButton, "DisableToFocus");
         g_pBtnIgnoreDecide    = findProperty(g_clsSSMenuButton, "bIgnoreDecide");
-        g_pBtnRemoteButton    = findProperty(g_clsSSMenuButton, "RemoteButton");
-    }
-    UObject* clsWidgetNav = findClassByName("WidgetNavigation");
-    if (clsWidgetNav) {
-        g_pNavUp   = findProperty(clsWidgetNav, "Up");
-        g_pNavDown = findProperty(clsWidgetNav, "Down");
-        if (g_pNavUp.valid() && g_pNavUp.innerStruct) {
-            g_offNavRule   = findProperty(g_pNavUp.innerStruct, "Rule").offset;
-            g_offNavName   = findProperty(g_pNavUp.innerStruct, "WidgetToFocus").offset;
-            g_offNavWidget = findProperty(g_pNavUp.innerStruct, "Widget").offset;
-        }
     }
     UObject* clsUserWidget = findClassByName("UserWidget");
     if (clsUserWidget) {
@@ -1530,9 +1492,7 @@ static void ensureUmgSchema() {
     }
 
     g_umgSchemaReady = true;
-    writeLog(true, "UMG Pause schema: Btn=%p NavOff=%d Up=%d Down=%d (Rule=%d Name=%d Weak=%d)",
-             g_clsSSMenuButton, g_pNavigation.offset, g_pNavUp.offset, g_pNavDown.offset,
-             g_offNavRule, g_offNavName, g_offNavWidget);
+    writeLog(true, "UMG Pause schema ready (SSMenuButton=%p)", g_clsSSMenuButton);
 }
 
 static void injectPauseButton(UObject* pauseMgr) {
@@ -1561,50 +1521,25 @@ static void injectPauseButton(UObject* pauseMgr) {
     UObject* tree = readPtr(pauseWbp, g_pWidgetTree.offset);
     if (!isValidObj(tree)) return;
 
-    // Collect all USSMenuButton widgets inside WBP_Pause_C
+    // Locate an unused (hidden/collapsed) USSMenuButton inside WBP_Pause_C
     UObject* targetBtn = isValidObj(g_modPauseBtn) ? g_modPauseBtn : nullptr;
-    UObject* retryBtn = nullptr;
-    UObject* trainBtn = nullptr;
-    UObject* cmdBtn   = nullptr;
-
-    for (int32_t i = 0; i < n; ++i) {
-        UObject* w = g_objObjects->getObject(i);
-        if (!w || !isValidObj(w) || w->OuterPrivate != tree) continue;
-        if (!isA(w, g_clsSSMenuButton)) continue;
-        std::string bn = getObjectName(w);
-        uint8_t vis = g_pVisibility.valid() ? readU8(w, g_pVisibility.offset) : 0;
-        if (bn == "RetryButton")           retryBtn = w;
-        if (bn == "TrainingSettingButton") trainBtn = w;
-        if (bn == "CommandListButton")     cmdBtn   = w;
-        if (!targetBtn && vis != 0) {
-            targetBtn = w;
+    if (!targetBtn) {
+        for (int32_t i = 0; i < n; ++i) {
+            UObject* w = g_objObjects->getObject(i);
+            if (!w || !isValidObj(w) || w->OuterPrivate != tree) continue;
+            if (!isA(w, g_clsSSMenuButton)) continue;
+            uint8_t vis = g_pVisibility.valid() ? readU8(w, g_pVisibility.offset) : 0;
+            if (vis != 0) {
+                targetBtn = w;
+                break;
+            }
         }
     }
     if (!targetBtn) return;
 
-    UObject* aboveBtn = (retryBtn && g_pVisibility.valid() && readU8(retryBtn, g_pVisibility.offset) == 0) ? retryBtn : nullptr;
-    UObject* belowBtn = (trainBtn && g_pVisibility.valid() && readU8(trainBtn, g_pVisibility.offset) == 0) ? trainBtn
-                      : ((cmdBtn && g_pVisibility.valid() && readU8(cmdBtn, g_pVisibility.offset) == 0) ? cmdBtn : nullptr);
-
-    // Log BEFORE state of SSMenuButton internal flags on RetryButton vs targetBtn
-    if (targetBtn != g_modPauseBtn) {
-        auto logBtnFlags = [&](UObject* b, const char* tag) {
-            if (!isValidObj(b)) return;
-            int act  = g_pBtnIsActive.valid()        ? (readBoolProp(b, g_pBtnIsActive) ? 1 : 0) : -1;
-            int dki  = g_pBtnDisableKeyInput.valid() ? (readBoolProp(b, g_pBtnDisableKeyInput) ? 1 : 0) : -1;
-            int dis  = g_pBtnIsDisabled.valid()      ? (readBoolProp(b, g_pBtnIsDisabled) ? 1 : 0) : -1;
-            int dtf  = g_pBtnDisableToFocus.valid()  ? (readBoolProp(b, g_pBtnDisableToFocus) ? 1 : 0) : -1;
-            int igd  = g_pBtnIgnoreDecide.valid()    ? (readBoolProp(b, g_pBtnIgnoreDecide) ? 1 : 0) : -1;
-            UObject* rb = g_pBtnRemoteButton.valid() ? readPtr(b, g_pBtnRemoteButton.offset) : nullptr;
-            writeLog(true, "BtnFlags[%s] %s: active=%d disKey=%d disabled=%d disFocus=%d ignDecide=%d remote=%p",
-                     tag, getObjectName(b).c_str(), act, dki, dis, dtf, igd, rb);
-        };
-        logBtnFlags(aboveBtn,  "retry");
-        logBtnFlags(targetBtn, "mod_before");
-    }
-
     // Set label, make visible & enabled, and call SSMenuButton's native Activate/Show vtable method (+0x4B8)
-    // (Exact sequence SSPauseManager::open executes for every enabled Pause button)
+    // (Exact sequence SSPauseManager::open executes for every enabled Pause button;
+    //  UE5 VerticalBox automatic navigation handles Up/Down order cleanly across all battle modes.)
     if (pMenuButtonSetText) {
         FTextUE5 ft = makeFText("Battle Fatigue");
         pMenuButtonSetText(targetBtn, &ft);
@@ -1624,61 +1559,8 @@ static void injectPauseButton(UObject* pauseMgr) {
 
     if (targetBtn != g_modPauseBtn) {
         int actAfter = g_pBtnIsActive.valid() ? (readBoolProp(targetBtn, g_pBtnIsActive) ? 1 : 0) : -1;
-        writeLog(true, "BtnActivate[%s] active_after=%d", getObjectName(targetBtn).c_str(), actAfter);
-    }
-
-    // Safely patch existing UWidgetNavigation Up/Down data directly in memory (zero NewObject/ProcessEvent crash)
-    auto patchNavData = [&](UObject* fromBtn, bool isDown, UObject* toBtn) -> bool {
-        if (!isValidObj(fromBtn) || !isValidObj(toBtn) || !g_pNavigation.valid()) return false;
-        UObject* navObj = readPtr(fromBtn, g_pNavigation.offset);
-        if (!isValidObj(navObj)) return false;
-        const PropInfo& dirProp = isDown ? g_pNavDown : g_pNavUp;
-        if (!dirProp.valid() || g_offNavRule < 0 || g_offNavName < 0) return false;
-        uint8_t* data = reinterpret_cast<uint8_t*>(navObj) + dirProp.offset;
-        data[g_offNavRule] = 1; // EUINavigationRule::Explicit
-        *reinterpret_cast<FName*>(data + g_offNavName) = toBtn->NamePrivate;
-        if (g_offNavWidget >= 0 && g_objObjects) {
-            FUObjectItem* item = g_objObjects->getItem(toBtn->InternalIndex);
-            if (item) {
-                int32_t* weak = reinterpret_cast<int32_t*>(data + g_offNavWidget);
-                weak[0] = toBtn->InternalIndex;
-                weak[1] = item->SerialNumber;
-            }
-        }
-        return true;
-    };
-
-    // Call UWidget::SetNavigationRuleExplicit using reflection-verified param type & offsets
-    auto callSetNavExplicit = [&](UObject* fromBtn, uint8_t dir /* 2=Up, 3=Down */, UObject* toBtn) -> bool {
-        if (!isValidObj(fromBtn) || !isValidObj(toBtn) || !g_fnSetNavRuleExplicit || !g_processEvent) return false;
-        if (g_offSetNavDir < 0 || g_offSetNavWgt < 0 || g_szSetNav == 0 || g_szSetNav > 64) return false;
-        if (!g_setNavIsObjPtr && !g_setNavIsFName) return false;
-        alignas(16) uint8_t buf[64] = {};
-        buf[g_offSetNavDir] = dir;
-        if (g_setNavIsObjPtr) {
-            *reinterpret_cast<UObject**>(buf + g_offSetNavWgt) = toBtn;
-        } else {
-            *reinterpret_cast<FName*>(buf + g_offSetNavWgt) = toBtn->NamePrivate;
-        }
-        g_processEvent(fromBtn, g_fnSetNavRuleExplicit, buf);
-        return true;
-    };
-
-    int links = 0;
-    if (aboveBtn) {
-        if (callSetNavExplicit(aboveBtn,  3, targetBtn) || patchNavData(aboveBtn,  true,  targetBtn)) ++links;
-        if (callSetNavExplicit(targetBtn, 2, aboveBtn)  || patchNavData(targetBtn, false, aboveBtn))  ++links;
-    }
-    if (belowBtn) {
-        if (callSetNavExplicit(targetBtn, 3, belowBtn)  || patchNavData(targetBtn, true,  belowBtn))  ++links;
-        if (callSetNavExplicit(belowBtn,  2, targetBtn) || patchNavData(belowBtn,  false, targetBtn)) ++links;
-    }
-
-    if (targetBtn != g_modPauseBtn) {
-        writeLog(true, "Injected focusable 'Battle Fatigue' on %s (links=%d/4, above=%s, below=%s)",
-                 getObjectName(targetBtn).c_str(), links,
-                 aboveBtn ? getObjectName(aboveBtn).c_str() : "<none>",
-                 belowBtn ? getObjectName(belowBtn).c_str() : "<none>");
+        writeLog(true, "Injected focusable 'Battle Fatigue' on %s (active=%d)",
+                 getObjectName(targetBtn).c_str(), actAfter);
     }
 
     g_pauseMgr    = pauseMgr;
@@ -1779,7 +1661,7 @@ static DWORD WINAPI initThread(LPVOID) {
     loadConfig();
     clearLog();
 
-    writeLog(true, "BattleFatigue v2.2.0 Native ASI starting...");
+    writeLog(true, "BattleFatigue v2.2.1 Native ASI starting...");
 
     if (!resolveEngineGlobals()) {
         writeLog(true, "ERROR: Failed to resolve UE5 globals (GUObjectArray=%p, FNamePool=%p, ProcessEvent=%p)",
@@ -1884,7 +1766,7 @@ static DWORD WINAPI initThread(LPVOID) {
 
     installPauseMenuHooks();
 
-    writeLog(true, "BattleFatigue v2.2.0 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
+    writeLog(true, "BattleFatigue v2.2.1 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
              hooked, g_cfg.enabled ? 1 : 0, g_cfg.hpThreshold);
     return 0;
 }

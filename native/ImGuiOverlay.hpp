@@ -344,7 +344,7 @@ static void renderBattleFatigueImGui() {
 
         dl->AddText(font, szTitle, ImVec2(x0 + S(24.0f), y), u32(colWhite), "BATTLE FATIGUE");
 
-        const char* ver = "v2.2.0";
+        const char* ver = "v2.2.1";
         const ImVec2 vSz = measure(szSmall, ver);
         const float pW = vSz.x + S(16.0f);
         const float pH = vSz.y + S(6.0f);

@@ -2,6 +2,13 @@
 
 All notable changes to **Battle Fatigue (Low HP Stance)** are documented in this file.
 
+## [2.2.1] - 2026-12-05
+
+### Fixed
+- **Pause Menu navigation across all battle modes:** Removed hardcoded Up/Down explicit navigation overrides between `Retry`, `Battle Fatigue`, and `Explanation of Controls` so UE5's native `VerticalBox` navigation steps cleanly through every visible button in exact order across Training, VS Battle, Episode Battle, Custom Battle, and Tournament modes (fixing the focus skip / loop on `Explanation of Controls` in normal battles).
+
+---
+
 ## [2.2.0] - 2026-12-05
 
 ### Added
