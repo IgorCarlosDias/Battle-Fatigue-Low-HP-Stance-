@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build a clean release .zip for Battle Fatigue (Low HP Stance) v2.0.0 (Native ASI)."""
+"""Build a clean release .zip for Battle Fatigue (Low HP Stance) (Native ASI). Version is set in VERSION below."""
 
 import zipfile
 from pathlib import Path
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
 ZIP_PATH = DIST_DIR / f"Battle-Fatigue-Low-HP-Stance-v{VERSION}.zip"

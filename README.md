@@ -30,7 +30,7 @@ O mod **Battle Fatigue** traz essa imersão de volta: quando qualquer lutador en
 - **Ground & Mid-Air Support:** Works seamlessly whether your character is grounded or floating mid-air.
 - **100% Visual / Zero Input Delay:** Hooks the engine's visual animation cache (`KoratCharacterLocomotionComponent`). Moving, dashing, blocking, vanishes, counters, charging ki, or attacking immediately cancels the pose on the exact same frame.
 - **Universal Compatibility:** Works across the base roster, DLCs, transformations, and custom modded characters (no `.pak` / `.utoc` asset conflicts).
-- **Desativa-se em partidas online (melhor esforço):** Attempts to disable itself automatically during online matches and replays.
+- **Auto-disables online (best effort):** Attempts to disable itself automatically during online matches and replays.
 - **Native C++ `.asi` Plugin (Zero UE4SS):** Standalone native plugin running synchronously on the Game Thread via direct `UFunction::Func` hooking (~12 µs/call measured in-game, zero UE4SS/Lua dependency).
 
 ---
@@ -45,7 +45,7 @@ O mod **Battle Fatigue** traz essa imersão de volta: quando qualquer lutador en
 
 ## 🛠️ Installation / Instalação
 
-1. Download `Battle-Fatigue-Low-HP-Stance-v2.1.0.zip`.
+1. Download the latest release (`Battle-Fatigue-Low-HP-Stance-v2.2.2.zip`).
 2. Copy `BattleFatigue.asi` and `BattleFatigue.ini` into:
    ```text
    <GameDirectory>\SparkingZERO\Binaries\Win64\plugins\
@@ -65,19 +65,26 @@ You can tweak settings in `SparkingZERO\Binaries\Win64\plugins\BattleFatigue.ini
 | :--- | :--- | :--- |
 | `enabled` | `1` | Enable or disable the mod |
 | `hpThreshold` | `10000.0` | Health trigger threshold (`10000` = last red bar) |
+| `fallbackRatio` | `0.30` | HP ratio used when a fighter's max HP is at or below `hpThreshold` |
 | `enablePlayer1` | `1` | Apply to Player 1 |
 | `enablePlayer2` | `1` | Apply to Player 2 / CPU |
 | `groundOnly` | `0` | `0` = ground & air; `1` = ground only |
 | `maxIdleSpeed` | `25.0` | Velocity threshold to consider idle |
+| `maxInputMagnitude` | `0.05` | Analog stick deadzone (moving past it cancels the stance) |
+| `idleDelaySec` | `0.10` | Wait after stopping before showing the stance (min `0.10`) |
+| `airTransitionDelaySec` | `0.25` | Extra wait after jumps, landings and dash up/down (min `0.10`) |
 | `enableHotkeys` | `1` | Enable live toggle hotkey (`F7`) |
 | `enableDevHotkeys` | `0` | Enable diagnostic dump hotkey (`F9`) |
 | `profile` | `0` | Measure hook calls/sec and average µs in `F9` dump |
+| `logDebug` | `0` | Diagnostic log to `%TEMP%\BattleFatigueASI.log` |
 
 ### In-Game Menu & Hotkeys:
-- **Pause (`Start`) during a fight** — Automatically opens the exclusive **Battle Fatigue** settings panel on the side of the screen (changes apply live and auto-save to `BattleFatigue.ini`).
-- **`F8`** — Manually toggle the Battle Fatigue settings panel anytime.
+- **Pause (`Start`) → `Battle Fatigue`** — Opens the in-game settings overlay (changes apply live and auto-save to `BattleFatigue.ini`).
+- **`F6`** — Toggle the Battle Fatigue settings overlay anytime.
 - **`F7`** — Toggle Battle Fatigue ON / OFF live (`enableHotkeys=1`).
 - **`F9`** — Dump live diagnostics & profiler stats to `%TEMP%\BattleFatigueASI.log` (requires `enableDevHotkeys=1`).
+
+> Hotkeys only respond while the game window is focused. After a game update, if the Pause-menu button no longer appears, the mod has safely disabled that integration for the unrecognized build — the stance and the `F6` overlay keep working.
 
 ---
 
