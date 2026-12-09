@@ -1,4 +1,4 @@
-// Battle Fatigue (Low HP Stance) v2.2.1 - Native C++ ASI Plugin (Zero UE4SS)
+// Battle Fatigue (Low HP Stance) v2.2.2 - Native C++ ASI Plugin (Zero UE4SS)
 // Dragon Ball: Sparking! ZERO (Unreal Engine 5.1.1)
 //
 // 100% Game-Thread driven via direct UFunction::Func swap on KoratCharacterLocomotionComponent.
@@ -13,6 +13,7 @@
 #include "MinHook.h"
 #include "ImGuiOverlay.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -29,20 +30,22 @@ namespace {
 // ============================================================================
 // Configuration (loaded from BattleFatigue.ini next to the .asi)
 // ============================================================================
+// Fields editable from the in-game overlay (input/render threads) are std::atomic,
+// because the Game Thread reads them concurrently inside the locomotion hooks.
 struct Config {
-    bool   enabled               = true;
-    double hpThreshold           = 10000.0;
+    std::atomic<bool>   enabled{true};
+    std::atomic<double> hpThreshold{10000.0};
     double fallbackRatio         = 0.30;
-    bool   enablePlayer1         = true;
-    bool   enablePlayer2         = true;
-    bool   groundOnly            = false;
+    std::atomic<bool>   enablePlayer1{true};
+    std::atomic<bool>   enablePlayer2{true};
+    std::atomic<bool>   groundOnly{false};
     double maxIdleSpeed          = 25.0;
     double maxIdleSpeedSq        = 625.0;
     double maxInputMagnitude     = 0.05;
     double maxInputMagSq         = 0.0025;
-    double idleDelaySec          = 0.10;
-    double airTransitionDelaySec = 0.25;
-    bool   enableHotkeys         = true;
+    std::atomic<double> idleDelaySec{0.10};
+    std::atomic<double> airTransitionDelaySec{0.25};
+    std::atomic<bool>   enableHotkeys{true};
     bool   enableDevHotkeys      = false;
     bool   profile               = false;
     bool   logDebug              = false;
@@ -97,7 +100,7 @@ static void clearLog() {
     if (!f) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    std::fprintf(f, "=== Battle Fatigue v2.2.1 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
+    std::fprintf(f, "=== Battle Fatigue v2.2.2 Native ASI Log (%04u-%02u-%02u %02u:%02u:%02u) ===\n",
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::fclose(f);
 }
@@ -148,14 +151,14 @@ static void saveConfig() {
     char buf[64] = {};
     const char* p = g_iniPath;
     WritePrivateProfileStringA("BattleFatigue", "enabled", g_cfg.enabled ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%.1f", g_cfg.hpThreshold);
+    std::snprintf(buf, sizeof(buf), "%.1f", g_cfg.hpThreshold.load());
     WritePrivateProfileStringA("BattleFatigue", "hpThreshold", buf, p);
     WritePrivateProfileStringA("BattleFatigue", "enablePlayer1", g_cfg.enablePlayer1 ? "1" : "0", p);
     WritePrivateProfileStringA("BattleFatigue", "enablePlayer2", g_cfg.enablePlayer2 ? "1" : "0", p);
     WritePrivateProfileStringA("BattleFatigue", "groundOnly", g_cfg.groundOnly ? "1" : "0", p);
-    std::snprintf(buf, sizeof(buf), "%.2f", g_cfg.idleDelaySec);
+    std::snprintf(buf, sizeof(buf), "%.2f", g_cfg.idleDelaySec.load());
     WritePrivateProfileStringA("BattleFatigue", "idleDelaySec", buf, p);
-    std::snprintf(buf, sizeof(buf), "%.2f", g_cfg.airTransitionDelaySec);
+    std::snprintf(buf, sizeof(buf), "%.2f", g_cfg.airTransitionDelaySec.load());
     WritePrivateProfileStringA("BattleFatigue", "airTransitionDelaySec", buf, p);
     WritePrivateProfileStringA("BattleFatigue", "enableHotkeys", g_cfg.enableHotkeys ? "1" : "0", p);
 }
@@ -242,6 +245,20 @@ constexpr size_t OFF_UFUNC_FUNC              = 0xD8;
 using ProcessEventFn = void (*)(UObject* obj, UObject* fn, void* params);
 using NativeFuncPtr  = void (*)(UObject* context, void* stack, void* result);
 
+// Main module ranges (used to sanity-check vtable entries before calling them)
+static uintptr_t g_imageStart = 0, g_imageEnd = 0;
+static uintptr_t g_textStart  = 0, g_textEnd  = 0;
+static uint32_t  g_peTimestamp = 0;
+
+static bool isInGameImage(const void* p) {
+    uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return a >= g_imageStart && a < g_imageEnd;
+}
+static bool isInGameText(const void* p) {
+    uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return a >= g_textStart && a < g_textEnd;
+}
+
 static FChunkedFixedUObjectArray* g_objObjects = nullptr;
 static FNamePool*                 g_namePool   = nullptr;
 static ProcessEventFn             g_processEvent = nullptr;
@@ -257,11 +274,16 @@ static bool getTextSection(uint8_t*& outStart, size_t& outSize) {
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    g_imageStart  = reinterpret_cast<uintptr_t>(base);
+    g_imageEnd    = g_imageStart + nt->OptionalHeader.SizeOfImage;
+    g_peTimestamp = nt->FileHeader.TimeDateStamp;
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         if (std::memcmp(sec[i].Name, ".text", 5) == 0) {
             outStart = base + sec[i].VirtualAddress;
             outSize  = sec[i].Misc.VirtualSize;
+            g_textStart = reinterpret_cast<uintptr_t>(outStart);
+            g_textEnd   = g_textStart + outSize;
             return true;
         }
     }
@@ -282,6 +304,15 @@ static uint8_t* findPattern(uint8_t* start, size_t size, const uint8_t* pat, con
         if (ok) return start + i;
     }
     return nullptr;
+}
+
+// Returns the hit only when the signature matches EXACTLY once. A missing OR duplicated
+// match means the game build changed and the address can no longer be trusted.
+static uint8_t* findPatternUnique(uint8_t* start, size_t size, const uint8_t* pat, const char* mask, int& outCount) {
+    uint8_t* first = findPattern(start, size, pat, mask);
+    outCount = first ? 1 : 0;
+    if (first && findPattern(start, size, pat, mask, static_cast<size_t>(first - start) + 1)) outCount = 2;
+    return (outCount == 1) ? first : nullptr;
 }
 
 static bool resolveEngineGlobals() {
@@ -361,6 +392,34 @@ static std::string getNameByIndex(uint32_t compIdx) {
     return out;
 }
 
+// Allocation-free FName comparison (used by every reflection scan over GUObjectArray).
+static bool nameEquals(uint32_t compIdx, const char* s, size_t sLen) {
+    if (!g_namePool || !s) return false;
+    uint32_t blockIdx = compIdx >> 16;
+    uint32_t offset   = compIdx & 0xFFFF;
+    if (blockIdx >= 8192) return false;
+    const uint8_t* block = g_namePool->Blocks[blockIdx];
+    if (!block) return false;
+    const uint8_t* entry = block + (offset * 2);
+    uint16_t header = *reinterpret_cast<const uint16_t*>(entry);
+    uint16_t len = header >> 6;
+    if (len == 0 || len > 512 || len != sLen) return false;
+    if ((header & 1) == 0) return std::memcmp(entry + 2, s, len) == 0;
+    const wchar_t* w = reinterpret_cast<const wchar_t*>(entry + 2);
+    for (uint16_t i = 0; i < len; ++i) {
+        if (w[i] != static_cast<wchar_t>(static_cast<unsigned char>(s[i]))) return false;
+    }
+    return true;
+}
+
+static bool nameEquals(uint32_t compIdx, const char* s) {
+    return s ? nameEquals(compIdx, s, std::strlen(s)) : false;
+}
+
+static bool objNameEquals(const UObject* obj, const char* s) {
+    return obj && nameEquals(obj->NamePrivate.ComparisonIndex, s);
+}
+
 static std::string getObjectName(const UObject* obj) {
     if (!obj) return {};
     return getNameByIndex(obj->NamePrivate.ComparisonIndex);
@@ -371,8 +430,10 @@ static bool isValidObj(const UObject* obj) {
     int32_t idx = obj->InternalIndex;
     FUObjectItem* item = g_objObjects->getItem(idx);
     if (!item || item->Object != obj) return false;
-    // EInternalObjectFlags::Unreachable (1<<27) | PendingKill (1<<29) | Garbage (1<<26)
-    constexpr int32_t kInvalidFlags = (1 << 26) | (1 << 27) | (1 << 29);
+    // UE 5.1 EInternalObjectFlags (ObjectMacros.h): Garbage = 1<<21, Unreachable = 1<<28,
+    // PendingKill (deprecated alias kept for safety) = 1<<29.
+    // NOTE: bits 26/27 are Async/AsyncLoading (live objects) and must NOT be treated as invalid.
+    constexpr int32_t kInvalidFlags = (1 << 21) | (1 << 28) | (1 << 29);
     return (item->Flags & kInvalidFlags) == 0;
 }
 
@@ -388,13 +449,15 @@ static bool isA(const UObject* obj, const UObject* targetClass) {
 
 static UObject* findClassByName(const char* className) {
     if (!g_objObjects) return nullptr;
+    const size_t nameLen = std::strlen(className);
     int32_t n = g_objObjects->NumElements;
     for (int32_t i = 0; i < n; ++i) {
         UObject* o = g_objObjects->getObject(i);
         if (!o || !o->ClassPrivate) continue;
-        if (getObjectName(o) == className) {
-            std::string clsName = getObjectName(o->ClassPrivate);
-            if (clsName == "Class" || clsName == "BlueprintGeneratedClass" || clsName == "ScriptStruct") {
+        if (nameEquals(o->NamePrivate.ComparisonIndex, className, nameLen)) {
+            const UObject* meta = o->ClassPrivate;
+            if (objNameEquals(meta, "Class") || objNameEquals(meta, "BlueprintGeneratedClass") ||
+                objNameEquals(meta, "ScriptStruct")) {
                 return o;
             }
         }
@@ -404,12 +467,12 @@ static UObject* findClassByName(const char* className) {
 
 static UObject* findDefaultObjectOfClass(UObject* cls) {
     if (!cls || !g_objObjects) return nullptr;
-    std::string defName = "Default__" + getObjectName(cls);
+    const std::string defName = "Default__" + getObjectName(cls);
     int32_t n = g_objObjects->NumElements;
     for (int32_t i = 0; i < n; ++i) {
         UObject* o = g_objObjects->getObject(i);
         if (!o || o->ClassPrivate != cls) continue;
-        if (getObjectName(o) == defName) return o;
+        if (nameEquals(o->NamePrivate.ComparisonIndex, defName.c_str(), defName.size())) return o;
     }
     return nullptr;
 }
@@ -432,7 +495,7 @@ static PropInfo findProperty(UObject* ustruct, const char* propName) {
         uint8_t* field = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(cur) + OFF_USTRUCT_CHILDPROPERTIES);
         while (field) {
             FName fn = *reinterpret_cast<FName*>(field + OFF_FFIELD_NAMEPRIVATE);
-            if (getNameByIndex(fn.ComparisonIndex) == propName) {
+            if (nameEquals(fn.ComparisonIndex, propName)) {
                 info.offset   = *reinterpret_cast<int32_t*>(field + OFF_FPROPERTY_OFFSET);
                 info.elemSize = *reinterpret_cast<int32_t*>(field + OFF_FPROPERTY_ELEMENTSIZE);
                 uint8_t* fclass = *reinterpret_cast<uint8_t**>(field + OFF_FFIELD_CLASSPRIVATE);
@@ -460,7 +523,7 @@ static UObject* findFunction(UObject* ustruct, const char* funcName) {
     while (cur) {
         UObject* child = *reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(cur) + OFF_USTRUCT_CHILDREN);
         while (child) {
-            if (getObjectName(child) == funcName) {
+            if (objNameEquals(child, funcName)) {
                 return child;
             }
             child = *reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(child) + OFF_UFIELD_NEXT);
@@ -697,8 +760,10 @@ static void clearOverride(UObject* lc) {
     }
 }
 
+// Undo our visual override ONLY if we actually wrote it. Never touch a genuine
+// stand-stun applied by the game itself (same LocoState=12 / Stun=STAND values).
 static void clearFatigueSafe(FighterState& st) {
-    if (st.locoComp) clearOverride(st.locoComp);
+    if (st.weOverrode && st.locoComp) clearOverride(st.locoComp);
     st.weOverrode = false;
     st.isFatigued = false;
 }
@@ -775,7 +840,7 @@ struct BattleCtx {
 static UObject* findOuterWorld(UObject* obj) {
     UObject* cur = obj;
     for (int depth = 0; cur && depth < 8; ++depth) {
-        if (isValidObj(cur) && cur->ClassPrivate && getObjectName(cur->ClassPrivate) == "World") {
+        if (isValidObj(cur) && cur->ClassPrivate && objNameEquals(cur->ClassPrivate, "World")) {
             return cur;
         }
         cur = cur->OuterPrivate;
@@ -965,6 +1030,7 @@ static bool evaluateFighter(UObject* pawn, int side, double now) {
     ensurePawnSchema(pawn);
 
     if (pawn != st.pawn || !isValidObj(st.locoComp)) {
+        clearFatigueSafe(st); // restore the previous component before forgetting it
         st.reset();
         st.pawn = pawn;
         st.locoComp = resolvePawnLocoComp(pawn);
@@ -1102,6 +1168,10 @@ static void runThrottledTick(double now, UObject* hintLoco) {
         if (g_inValidBattle) {
             g_inValidBattle = false;
             g_activeWorld.store(nullptr, std::memory_order_release);
+            // Restore any cache we overrode BEFORE dropping the state, otherwise the
+            // fake stun values could leak into the game's own locomotion state machine.
+            clearFatigueSafe(g_fighters[0]);
+            clearFatigueSafe(g_fighters[1]);
             g_fighters[0].reset();
             g_fighters[1].reset();
         }
@@ -1111,12 +1181,21 @@ static void runThrottledTick(double now, UObject* hintLoco) {
 
     g_inValidBattle = true;
     bool anyLowHp = false;
-    if (g_cfg.enablePlayer1 && b.p1) {
-        if (evaluateFighter(b.p1, 0, now)) anyLowHp = true;
-    }
-    if (g_cfg.enablePlayer2 && b.p2) {
-        if (evaluateFighter(b.p2, 1, now)) anyLowHp = true;
-    }
+    auto evalSide = [&](bool sideEnabled, UObject* pawn, int side) {
+        if (sideEnabled && pawn) {
+            if (evaluateFighter(pawn, side, now)) anyLowHp = true;
+            return;
+        }
+        // Side disabled (or no pawn): drop eligibility so the hot path stops applying
+        // the stance immediately, and undo any override still in the cache.
+        FighterState& st = g_fighters[side];
+        clearFatigueSafe(st);
+        st.eligible = false;
+        st.lowHp = false;
+        st.tickBusyReason = sideEnabled ? "noPawn" : "sideDisabled";
+    };
+    evalSide(g_cfg.enablePlayer1, b.p1, 0);
+    evalSide(g_cfg.enablePlayer2, b.p2, 1);
     g_nextTickClock = now + (anyLowHp ? 0.05 : 0.10);
 }
 
@@ -1124,7 +1203,7 @@ static void runThrottledTick(double now, UObject* hintLoco) {
 // Diagnostic Dump (F9 when enableDevHotkeys=1)
 // ============================================================================
 static void dumpDiagnostics() {
-    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.2.1 [F9-hotkey] ==========");
+    writeLog(true, "========== DIAGNOSTIC SNAPSHOT v2.2.2 [F9-hotkey] ==========");
     writeLog(true, "enabled=%d hookFiredCount=%llu (update=%llu, set=%llu) inValidBattle=%d battleFail=%s",
              g_cfg.enabled ? 1 : 0,
              static_cast<unsigned long long>(g_hookFiredCount),
@@ -1310,6 +1389,21 @@ static void evalAndApplyPostHook(UObject* lc, FighterState& st, double now) {
     st.isFatigued = true;
 }
 
+// Applies config toggles (from F7 or the in-game overlay) on the very next hook call,
+// instead of waiting for the throttled tick, so OFF / P1 / P2 switches act immediately.
+static void enforceConfigGates() {
+    const bool on = g_cfg.enabled;
+    for (int side = 0; side < 2; ++side) {
+        FighterState& st = g_fighters[side];
+        const bool sideOn = on && (side == 0 ? g_cfg.enablePlayer1.load() : g_cfg.enablePlayer2.load());
+        if (!sideOn && (st.eligible || st.weOverrode || st.isFatigued)) {
+            clearFatigueSafe(st);
+            st.eligible = false;
+            st.tickBusyReason = on ? "sideDisabled" : "disabled";
+        }
+    }
+}
+
 static void handlePostHook(UObject* lc) {
     ++g_hookFiredCount;
     double now = nowSec();
@@ -1317,24 +1411,20 @@ static void handlePostHook(UObject* lc) {
 
     // Edge-triggered hotkeys on Game Thread
     if (g_cfg.enableHotkeys) {
-        bool f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        bool f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0 && BFOverlay::isGameForeground();
         if (f7 && !g_f7Down) {
             g_cfg.enabled = !g_cfg.enabled;
-            writeLog(true, "Toggled via F7: enabled=%d", g_cfg.enabled ? 1 : 0);
-            if (!g_cfg.enabled) {
-                clearFatigueSafe(g_fighters[0]);
-                clearFatigueSafe(g_fighters[1]);
-                g_fighters[0].eligible = false;
-                g_fighters[1].eligible = false;
-            }
+            writeLog(false, "Toggled via F7: enabled=%d", g_cfg.enabled ? 1 : 0);
         }
         g_f7Down = f7;
     }
     if (g_cfg.enableDevHotkeys) {
-        bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0 && BFOverlay::isGameForeground();
         if (f9 && !g_f9Down) dumpDiagnostics();
         g_f9Down = f9;
     }
+
+    enforceConfigGates();
 
     if (now >= g_nextTickClock) {
         runThrottledTick(now, lc);
@@ -1361,7 +1451,8 @@ static void handlePostHook(UObject* lc) {
 }
 
 static void handlePreHook(UObject* lc) {
-    if (!g_inValidBattle || !g_cfg.enabled) return;
+    // Always restore our own override before the native function runs, even if the mod
+    // was just disabled from the overlay (no enabled/inValidBattle gate here on purpose).
     if (!g_fighters[0].weOverrode && !g_fighters[1].weOverrode) return;
     int side = findSideForLoco(lc);
     if (side >= 0 && g_fighters[side].weOverrode) {
@@ -1401,13 +1492,13 @@ struct FTextUE5 {
 using FnPauseOpen          = void (*)(UObject* pauseMgr, void* a2, void* a3, void* a4);
 using FnMenuButtonDecide   = bool (*)(UObject* menuBtn);
 using FnMenuButtonSetText  = void (*)(UObject* menuBtn, const FTextUE5* text);
-using FnMenuManagerFocus   = void (*)(UObject* menuMgr, UObject* targetBtn);
 using FnMenuButtonActivate = void (*)(UObject* menuBtn);
 
 static FnPauseOpen         oPauseOpen         = nullptr;
 static FnMenuButtonDecide  oMenuButtonDecide  = nullptr;
 static FnMenuButtonSetText pMenuButtonSetText = nullptr;
-static FnMenuManagerFocus  oMenuManagerFocus  = nullptr;
+static bool                g_uiHooksTrusted   = false; // all UI signatures matched exactly once
+static bool                g_vtableWarned     = false;
 
 // UMG Reflection cache (resolved lazily on first Pause open)
 static bool     g_umgSchemaReady        = false;
@@ -1492,7 +1583,7 @@ static void ensureUmgSchema() {
     }
 
     g_umgSchemaReady = true;
-    writeLog(true, "UMG Pause schema ready (SSMenuButton=%p)", g_clsSSMenuButton);
+    writeLog(false, "UMG Pause schema ready (SSMenuButton=%p)", g_clsSSMenuButton);
 }
 
 static void injectPauseButton(UObject* pauseMgr) {
@@ -1504,9 +1595,8 @@ static void injectPauseButton(UObject* pauseMgr) {
     int32_t n = g_objObjects->NumElements;
     for (int32_t i = n - 1; i >= 0; --i) {
         UObject* o = g_objObjects->getObject(i);
-        if (!o || !isValidObj(o) || o->NamePrivate.Number == 0) continue;
-        if (getObjectName(o) == "WBP_Pause_C" &&
-            o->ClassPrivate && getObjectName(o->ClassPrivate) == "WBP_Pause_C") {
+        if (!o || o->NamePrivate.Number == 0 || !o->ClassPrivate) continue;
+        if (objNameEquals(o, "WBP_Pause_C") && objNameEquals(o->ClassPrivate, "WBP_Pause_C") && isValidObj(o)) {
             pauseWbp = o;
             break;
         }
@@ -1552,14 +1642,21 @@ static void injectPauseButton(UObject* pauseMgr) {
     if (g_pBtnDisableToFocus.valid())  writeBoolProp(targetBtn, g_pBtnDisableToFocus, false);
     if (g_pBtnIgnoreDecide.valid())    writeBoolProp(targetBtn, g_pBtnIgnoreDecide, false);
 
-    if (targetBtn->VTable && targetBtn->VTable[0x4B8 / sizeof(void*)]) {
-        auto fnActivate = reinterpret_cast<FnMenuButtonActivate>(targetBtn->VTable[0x4B8 / sizeof(void*)]);
-        fnActivate(targetBtn);
+    // Native Activate/Show is a hardcoded vtable slot: only call it on the validated game build,
+    // and only if both the vtable and the slot point inside the game executable.
+    constexpr size_t kActivateSlot = 0x4B8 / sizeof(void*);
+    void** vt = targetBtn->VTable;
+    void*  fnSlot = (g_uiHooksTrusted && isInGameImage(vt)) ? vt[kActivateSlot] : nullptr;
+    if (fnSlot && isInGameText(fnSlot)) {
+        reinterpret_cast<FnMenuButtonActivate>(fnSlot)(targetBtn);
+    } else if (!g_vtableWarned) {
+        g_vtableWarned = true;
+        writeLog(true, "WARN: SSMenuButton vtable slot 0x4B8 failed validation (vt=%p fn=%p) - skipping Activate", vt, fnSlot);
     }
 
     if (targetBtn != g_modPauseBtn) {
         int actAfter = g_pBtnIsActive.valid() ? (readBoolProp(targetBtn, g_pBtnIsActive) ? 1 : 0) : -1;
-        writeLog(true, "Injected focusable 'Battle Fatigue' on %s (active=%d)",
+        writeLog(false, "Injected focusable 'Battle Fatigue' on %s (active=%d)",
                  getObjectName(targetBtn).c_str(), actAfter);
     }
 
@@ -1575,14 +1672,10 @@ static void hkPauseOpen(UObject* pauseMgr, void* a2, void* a3, void* a4) {
     }
 }
 
-static void hkMenuManagerFocus(UObject* menuMgr, UObject* targetBtn) {
-    if (oMenuManagerFocus) oMenuManagerFocus(menuMgr, targetBtn);
-}
-
 static bool hkMenuButtonDecide(UObject* menuBtn) {
     if (BFOverlay::isMenuOpen()) return false; // Block underlying Pause buttons while ImGui menu is open
     if (isValidObj(menuBtn) && menuBtn == g_modPauseBtn) {
-        writeLog(true, "Battle Fatigue pause button decided -> opening ImGui overlay!");
+        writeLog(false, "Battle Fatigue pause button decided -> opening ImGui overlay!");
         BFOverlay::openMenu();
         return true;
     }
@@ -1605,29 +1698,29 @@ static void installPauseMenuHooks() {
         0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0xDA,
         0x48, 0x8B, 0x89, 0x78, 0x04, 0x00, 0x00, 0x48
     };
-    static const uint8_t patMenuFocus[] = {
-        0x48, 0x85, 0xD2, 0x0F, 0x84, 0xB3, 0x00, 0x00, 0x00, 0x57, 0x48, 0x83, 0xEC, 0x20
-    };
+    int nPauseOpen = 0, nBtnDecide = 0, nBtnSetText = 0;
+    uint8_t* addrPauseOpen  = findPatternUnique(text, textSize, patPauseOpen,  "xxxxxxxxxxxxxxxxxxxxxxxx", nPauseOpen);
+    uint8_t* addrBtnDecide  = findPatternUnique(text, textSize, patBtnDecide,  "xxxxxxxxxxxxxxxx", nBtnDecide);
+    uint8_t* addrBtnSetText = findPatternUnique(text, textSize, patBtnSetText, "xxxxxxxxxxxxxxxxxxxxxxxx", nBtnSetText);
 
-    uint8_t* addrPauseOpen  = findPattern(text, textSize, patPauseOpen,  "xxxxxxxxxxxxxxxxxxxxxxxx");
-    uint8_t* addrBtnDecide  = findPattern(text, textSize, patBtnDecide,  "xxxxxxxxxxxxxxxx");
-    uint8_t* addrBtnSetText = findPattern(text, textSize, patBtnSetText, "xxxxxxxxxxxxxxxxxxxxxxxx");
-    uint8_t* addrMenuFocus  = findPattern(text, textSize, patMenuFocus,  "xxxxxxxxxxxxxx");
-
-    pMenuButtonSetText = reinterpret_cast<FnMenuButtonSetText>(addrBtnSetText);
+    // All-or-nothing: the Pause integration (hooks + hardcoded vtable slot) is only enabled
+    // when every UI signature matches exactly once, i.e. on the game build it was validated on.
+    // After a game patch it degrades gracefully to the F6 overlay instead of risking a crash.
+    g_uiHooksTrusted = addrPauseOpen && addrBtnDecide && addrBtnSetText;
+    if (!g_uiHooksTrusted) {
+        writeLog(true, "WARN: Pause menu integration disabled - unrecognized game build (PE timestamp=0x%08X, "
+                       "matches: PauseOpen=%d BtnDecide=%d SetText=%d). The F6 overlay is still available.",
+                 g_peTimestamp, nPauseOpen, nBtnDecide, nBtnSetText);
+    }
 
     if (MH_Initialize() != MH_OK) {
         writeLog(true, "WARN: MH_Initialize failed");
         return;
     }
-    if (addrPauseOpen) {
+    if (g_uiHooksTrusted) {
+        pMenuButtonSetText = reinterpret_cast<FnMenuButtonSetText>(addrBtnSetText);
         MH_CreateHook(addrPauseOpen, reinterpret_cast<void*>(&hkPauseOpen), reinterpret_cast<void**>(&oPauseOpen));
-    }
-    if (addrBtnDecide) {
         MH_CreateHook(addrBtnDecide, reinterpret_cast<void*>(&hkMenuButtonDecide), reinterpret_cast<void**>(&oMenuButtonDecide));
-    }
-    if (addrMenuFocus) {
-        MH_CreateHook(addrMenuFocus, reinterpret_cast<void*>(&hkMenuManagerFocus), reinterpret_cast<void**>(&oMenuManagerFocus));
     }
 
     BFOverlay::ConfigBridge bridge{
@@ -1645,8 +1738,8 @@ static void installPauseMenuHooks() {
     BFOverlay::installDX12Hooks(bridge);
 
     MH_EnableHook(MH_ALL_HOOKS);
-    writeLog(true, "Pause + DX12 ImGui hooks ready (PauseOpen=%p, BtnDecide=%p, SetText=%p)",
-             addrPauseOpen, addrBtnDecide, addrBtnSetText);
+    writeLog(true, "Pause + DX12 ImGui hooks ready (trusted=%d, PauseOpen=%p, BtnDecide=%p, SetText=%p)",
+             g_uiHooksTrusted ? 1 : 0, addrPauseOpen, addrBtnDecide, addrBtnSetText);
 }
 
 // ============================================================================
@@ -1661,7 +1754,7 @@ static DWORD WINAPI initThread(LPVOID) {
     loadConfig();
     clearLog();
 
-    writeLog(true, "BattleFatigue v2.2.1 Native ASI starting...");
+    writeLog(true, "BattleFatigue v2.2.2 Native ASI starting...");
 
     if (!resolveEngineGlobals()) {
         writeLog(true, "ERROR: Failed to resolve UE5 globals (GUObjectArray=%p, FNamePool=%p, ProcessEvent=%p)",
@@ -1678,8 +1771,8 @@ static DWORD WINAPI initThread(LPVOID) {
         writeLog(true, "ERROR: FNamePool validation failed (index 0 != 'None')");
         return 1;
     }
-    writeLog(true, "Engine globals OK: ObjObjects=%p (Num=%d) NamePool=%p ProcessEvent=%p",
-             g_objObjects, g_objObjects->NumElements, g_namePool, reinterpret_cast<void*>(g_processEvent));
+    writeLog(true, "Engine globals OK: ObjObjects=%p (Num=%d) NamePool=%p ProcessEvent=%p GameBuild=0x%08X",
+             g_objObjects, g_objObjects->NumElements, g_namePool, reinterpret_cast<void*>(g_processEvent), g_peTimestamp);
 
     // Wait until KoratCharacterLocomotionComponent is fully linked (ChildProperties + SetLocomotionParameterCache ready)
     for (int attempt = 0; attempt < 240; ++attempt) {
@@ -1766,14 +1859,14 @@ static DWORD WINAPI initThread(LPVOID) {
 
     installPauseMenuHooks();
 
-    writeLog(true, "BattleFatigue v2.2.1 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
-             hooked, g_cfg.enabled ? 1 : 0, g_cfg.hpThreshold);
+    writeLog(true, "BattleFatigue v2.2.2 Native ASI ready! (hooks=%d, enabled=%d, hpThreshold=%.0f)",
+             hooked, g_cfg.enabled ? 1 : 0, g_cfg.hpThreshold.load());
     return 0;
 }
 
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         g_selfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
@@ -1781,6 +1874,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
         if (h) CloseHandle(h);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         g_shuttingDown.store(true, std::memory_order_release);
+        // lpReserved != NULL => the whole process is terminating: other threads are already gone
+        // and the OS reclaims everything. Touching hooks/windows under the loader lock here can
+        // deadlock the game on exit, so only clean up on an explicit FreeLibrary.
+        if (lpReserved != nullptr) return TRUE;
         BFOverlay::shutdown();
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();

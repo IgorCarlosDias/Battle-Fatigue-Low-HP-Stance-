@@ -28,27 +28,58 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 
 namespace BFOverlay {
 
+// Settings shared between the Game Thread (reads) and the input/render threads (writes)
+// are std::atomic so cross-thread access is well-defined.
 struct ConfigBridge {
-    bool*   enabled;
-    double* hpThreshold;
-    bool*   enablePlayer1;
-    bool*   enablePlayer2;
-    bool*   groundOnly;
-    double* idleDelaySec;
-    double* airTransitionDelaySec;
-    bool*   enableHotkeys;
+    std::atomic<bool>*   enabled;
+    std::atomic<double>* hpThreshold;
+    std::atomic<bool>*   enablePlayer1;
+    std::atomic<bool>*   enablePlayer2;
+    std::atomic<bool>*   groundOnly;
+    std::atomic<double>* idleDelaySec;
+    std::atomic<double>* airTransitionDelaySec;
+    std::atomic<bool>*   enableHotkeys;
     void    (*saveFn)();
     void    (*logFn)(bool force, const char* fmt, ...);
 };
 
 static ConfigBridge      g_bridge{};
 static std::atomic<bool> g_menuOpen{false};
-static int               g_activeTab = 0; // 0 = General, 1 = Fine Tuning
-static int               g_selRow    = 0;
+static std::atomic<int>  g_activeTab{0}; // 0 = General, 1 = Fine Tuning
+static std::atomic<int>  g_selRow{0};
+
+// Debounced INI save: input threads only mark the config dirty; the actual file write
+// happens later on the render thread (hkPresent), never inside the XInput/WndProc callbacks.
+static std::atomic<ULONGLONG> g_saveDueMs{0};
+constexpr ULONGLONG kSaveDebounceMs = 400;
+
+static void requestSave() {
+    g_saveDueMs.store(GetTickCount64() + kSaveDebounceMs, std::memory_order_release);
+}
+
+static void flushPendingSave(bool force = false) {
+    ULONGLONG due = g_saveDueMs.load(std::memory_order_acquire);
+    if (due == 0) return;
+    if (!force && GetTickCount64() < due) return;
+    if (g_saveDueMs.compare_exchange_strong(due, 0, std::memory_order_acq_rel) && g_bridge.saveFn) {
+        g_bridge.saveFn();
+    }
+}
+
+// True only when the foreground window belongs to the game process, so hotkeys
+// (F6/F7/F9) never fire while the user is typing in another application.
+static bool isGameForeground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
 
 // Clean close-input release guards so Esc/B never leak to the Pause menu underneath
-static std::atomic<bool> g_swallowPadB{false};
-static std::atomic<bool> g_swallowPadA{false};
+// Per-controller bitmasks (bit N = XInput slot N) so every connected pad is handled.
+static std::atomic<uint8_t> g_swallowPadBMask{0};
+static std::atomic<uint8_t> g_swallowPadAMask{0};
 static std::atomic<bool> g_swallowKeyEsc{false};
 
 // True SwapChain backbuffer dimensions (updated on init & ResizeBuffers)
@@ -59,12 +90,12 @@ static float g_viewportH = 1080.0f;
 static ImFont* g_fontMain = nullptr;
 
 static void openMenu() {
-    g_swallowPadA.store(true, std::memory_order_release);
+    g_swallowPadAMask.store(0x0F, std::memory_order_release);
     g_menuOpen.store(true, std::memory_order_release);
 }
 
 static void closeMenu(bool fromPadB = false, bool fromEsc = false) {
-    if (fromPadB) g_swallowPadB.store(true, std::memory_order_release);
+    if (fromPadB) g_swallowPadBMask.store(0x0F, std::memory_order_release);
     if (fromEsc)  g_swallowKeyEsc.store(true, std::memory_order_release);
     g_menuOpen.store(false, std::memory_order_release);
 }
@@ -87,7 +118,7 @@ static void resetDefaults() {
     *g_bridge.idleDelaySec          = 0.10;
     *g_bridge.airTransitionDelaySec = 0.25;
     *g_bridge.enableHotkeys         = true;
-    if (g_bridge.saveFn) g_bridge.saveFn();
+    requestSave();
 }
 
 static void modifyOption(int tab, int row, int dir) {
@@ -115,7 +146,7 @@ static void modifyOption(int tab, int row, int dir) {
             default: return;
         }
     }
-    if (g_bridge.saveFn) g_bridge.saveFn();
+    requestSave();
 }
 
 static void handleNav(bool up, bool down, bool left, bool right,
@@ -138,8 +169,9 @@ static WNDPROC          oWndProc         = nullptr;
 static HWND             g_gameHwnd       = nullptr;
 using FnXInputGetState = DWORD (WINAPI*)(DWORD, XINPUT_STATE*);
 static FnXInputGetState oXInputGetState  = nullptr;
-static uint16_t         g_prevPadButtons = 0;
-static ULONGLONG        g_nextStickNavMs = 0;
+constexpr DWORD         kMaxPads         = 4;
+static uint16_t         g_prevPadButtons[kMaxPads] = {};
+static ULONGLONG        g_nextStickNavMs[kMaxPads] = {};
 
 static LRESULT CALLBACK hkWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!isMenuOpen() && g_swallowKeyEsc.load(std::memory_order_acquire)) {
@@ -173,43 +205,42 @@ static LRESULT CALLBACK hkWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
         }
     }
-    return CallWindowProcA(oWndProc, hwnd, msg, wp, lp);
+    return CallWindowProcW(oWndProc, hwnd, msg, wp, lp);
 }
 
 static DWORD WINAPI hkXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
     DWORD res = oXInputGetState ? oXInputGetState(dwUserIndex, pState) : ERROR_DEVICE_NOT_CONNECTED;
-    if (res != ERROR_SUCCESS || !pState) return res;
+    if (res != ERROR_SUCCESS || !pState || dwUserIndex >= kMaxPads) return res;
+    const uint8_t slotBit = static_cast<uint8_t>(1u << dwUserIndex);
 
     if (!isMenuOpen()) {
-        if (dwUserIndex == 0) {
-            g_prevPadButtons = pState->Gamepad.wButtons;
-            if (g_swallowPadB.load(std::memory_order_acquire)) {
-                if (pState->Gamepad.wButtons & XINPUT_GAMEPAD_B) {
-                    pState->Gamepad.wButtons &= ~XINPUT_GAMEPAD_B;
-                } else {
-                    g_swallowPadB.store(false, std::memory_order_release);
-                }
+        g_prevPadButtons[dwUserIndex] = pState->Gamepad.wButtons;
+        if (g_swallowPadBMask.load(std::memory_order_acquire) & slotBit) {
+            if (pState->Gamepad.wButtons & XINPUT_GAMEPAD_B) {
+                pState->Gamepad.wButtons &= ~XINPUT_GAMEPAD_B;
+            } else {
+                g_swallowPadBMask.fetch_and(static_cast<uint8_t>(~slotBit), std::memory_order_acq_rel);
             }
         }
         return res;
     }
 
-    if (dwUserIndex == 0) {
+    {
         uint16_t cur = pState->Gamepad.wButtons;
-        if (g_swallowPadA.load(std::memory_order_acquire)) {
+        if (g_swallowPadAMask.load(std::memory_order_acquire) & slotBit) {
             if (cur & XINPUT_GAMEPAD_A) cur &= ~XINPUT_GAMEPAD_A;
-            else                        g_swallowPadA.store(false, std::memory_order_release);
+            else g_swallowPadAMask.fetch_and(static_cast<uint8_t>(~slotBit), std::memory_order_acq_rel);
         }
 
-        uint16_t prs = static_cast<uint16_t>(cur & ~g_prevPadButtons);
-        g_prevPadButtons = cur;
+        uint16_t prs = static_cast<uint16_t>(cur & ~g_prevPadButtons[dwUserIndex]);
+        g_prevPadButtons[dwUserIndex] = cur;
 
         bool sUp = false, sDown = false, sLeft = false, sRight = false;
         constexpr SHORT kDeadzone = 16000;
         const ULONGLONG nowMs = GetTickCount64();
         const bool stickMoved = (std::abs(pState->Gamepad.sThumbLY) > kDeadzone) ||
                                 (std::abs(pState->Gamepad.sThumbLX) > kDeadzone);
-        if (stickMoved && nowMs >= g_nextStickNavMs) {
+        if (stickMoved && nowMs >= g_nextStickNavMs[dwUserIndex]) {
             if (std::abs(pState->Gamepad.sThumbLY) >= std::abs(pState->Gamepad.sThumbLX)) {
                 if (pState->Gamepad.sThumbLY > kDeadzone)  sUp   = true;
                 if (pState->Gamepad.sThumbLY < -kDeadzone) sDown = true;
@@ -217,9 +248,9 @@ static DWORD WINAPI hkXInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
                 if (pState->Gamepad.sThumbLX < -kDeadzone) sLeft  = true;
                 if (pState->Gamepad.sThumbLX > kDeadzone)  sRight = true;
             }
-            g_nextStickNavMs = nowMs + 175;
+            g_nextStickNavMs[dwUserIndex] = nowMs + 175;
         } else if (!stickMoved) {
-            g_nextStickNavMs = 0;
+            g_nextStickNavMs[dwUserIndex] = 0;
         }
 
         handleNav(
@@ -344,7 +375,7 @@ static void renderBattleFatigueImGui() {
 
         dl->AddText(font, szTitle, ImVec2(x0 + S(24.0f), y), u32(colWhite), "BATTLE FATIGUE");
 
-        const char* ver = "v2.2.1";
+        const char* ver = "v2.2.2";
         const ImVec2 vSz = measure(szSmall, ver);
         const float pW = vSz.x + S(16.0f);
         const float pH = vSz.y + S(6.0f);
@@ -528,10 +559,10 @@ static void renderBattleFatigueImGui() {
         drawToggle(4, "Mid-Air Stance", !(*g_bridge.groundOnly),
                    "ON: triggers both on the ground and hovering idle in mid-air. OFF: ground only.");
     } else if (g_bridge.enabled) {
-        std::snprintf(buf, sizeof(buf), "%.2f s", *g_bridge.idleDelaySec);
+        std::snprintf(buf, sizeof(buf), "%.2f s", g_bridge.idleDelaySec->load());
         drawStepper(0, "Idle Delay", buf, static_cast<float>((*g_bridge.idleDelaySec - 0.10) / 0.30),
                     "Short stabilization wait after stopping movement before entering the exhausted pose (min 0.10s).");
-        std::snprintf(buf, sizeof(buf), "%.2f s", *g_bridge.airTransitionDelaySec);
+        std::snprintf(buf, sizeof(buf), "%.2f s", g_bridge.airTransitionDelaySec->load());
         drawStepper(1, "Air & Landing Delay", buf, static_cast<float>((*g_bridge.airTransitionDelaySec - 0.10) / 0.50),
                     "Extra grace window after jumping, landing, or fast RT x2 descent to prevent jitter (min 0.10s).");
         drawToggle(2, "F7 Live Hotkey", *g_bridge.enableHotkeys,
@@ -588,6 +619,7 @@ struct FrameCtx {
     ID3D12CommandAllocator*     allocator  = nullptr;
     ID3D12Resource*             backBuffer = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle{};
+    UINT64                      fenceValue = 0; // GPU fence value of the last overlay submit using this allocator
 };
 
 static ID3D12Device*              g_d3dDevice   = nullptr;
@@ -600,6 +632,23 @@ static uint32_t                   g_srvInc      = 0;
 static bool                       g_srvUsed[64] = {};
 static bool                       g_imguiInit   = false;
 static std::mutex                 g_dxMutex;
+static ID3D12Fence*               g_fence        = nullptr;
+static HANDLE                     g_fenceEvent   = nullptr;
+static UINT64                     g_fenceCounter = 0;
+
+// Blocks until the GPU has finished the overlay work tagged with `value` (bounded wait).
+// Returns false on timeout so callers can skip touching resources that are still in flight.
+static bool waitForFenceValue(UINT64 value, DWORD timeoutMs = 250) {
+    if (!g_fence || value == 0) return true;
+    if (g_fence->GetCompletedValue() >= value) return true;
+    if (!g_fenceEvent) return false;
+    if (FAILED(g_fence->SetEventOnCompletion(value, g_fenceEvent))) return false;
+    return WaitForSingleObject(g_fenceEvent, timeoutMs) == WAIT_OBJECT_0;
+}
+
+static void waitForOverlayGpuIdle() {
+    waitForFenceValue(g_fenceCounter, 1000);
+}
 
 using FnPresent             = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT);
 using FnResizeBuffers       = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
@@ -633,6 +682,7 @@ static void srvFree(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE cpu, D
 }
 
 static void releaseRenderTargets() {
+    waitForOverlayGpuIdle(); // our last command list may still reference these back buffers
     for (auto& f : g_frames) {
         if (f.backBuffer) { f.backBuffer->Release(); f.backBuffer = nullptr; }
     }
@@ -650,6 +700,7 @@ static bool createRenderTargets(IDXGISwapChain3* sc) {
     }
 
     if (g_frames.size() != count) {
+        waitForOverlayGpuIdle();
         for (auto& f : g_frames) {
             if (f.allocator) f.allocator->Release();
             if (f.backBuffer) f.backBuffer->Release();
@@ -728,6 +779,10 @@ static bool initImGuiDX12(IDXGISwapChain3* sc) {
     }
     g_cmdList->Close();
 
+    if (FAILED(g_d3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence)))) return false;
+    g_fenceEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    if (!g_fenceEvent) return false;
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -748,7 +803,7 @@ static bool initImGuiDX12(IDXGISwapChain3* sc) {
     if (!ImGui_ImplDX12_Init(&initInfo)) return false;
 
     if (g_gameHwnd && !oWndProc) {
-        oWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrA(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hkWndProc)));
+        oWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hkWndProc)));
     }
 
     g_imguiInit = true;
@@ -782,7 +837,8 @@ static HRESULT STDMETHODCALLTYPE hkResizeBuffers(IDXGISwapChain3* sc, UINT count
 static bool g_f6PrevDown = false;
 
 static HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain3* sc, UINT sync, UINT flags) {
-    bool f6Now = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+    flushPendingSave();
+    bool f6Now = (GetAsyncKeyState(VK_F6) & 0x8000) != 0 && isGameForeground();
     if (f6Now && !g_f6PrevDown) {
         if (isMenuOpen()) closeMenu();
         else              openMenu();
@@ -799,7 +855,9 @@ static HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain3* sc, UINT sync, UINT 
             if (idx < g_frames.size()) {
                 if (!g_frames[idx].backBuffer) createRenderTargets(sc);
                 FrameCtx& fc = g_frames[idx];
-                if (fc.backBuffer && fc.allocator && g_cmdList) {
+                // Never reset an allocator the GPU may still be executing (prevents DEVICE_REMOVED
+                // with frame generation / deep frame queues). On timeout, skip the overlay this frame.
+                if (fc.backBuffer && fc.allocator && g_cmdList && waitForFenceValue(fc.fenceValue)) {
                     ImGui_ImplDX12_NewFrame();
                     ImGui_ImplWin32_NewFrame();
 
@@ -841,6 +899,9 @@ static HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain3* sc, UINT sync, UINT 
                     g_cmdList->Close();
                     ID3D12CommandList* cl = g_cmdList;
                     oExecuteCommandLists(g_cmdQueue, 1, &cl);
+                    if (g_fence && SUCCEEDED(g_cmdQueue->Signal(g_fence, g_fenceCounter + 1))) {
+                        fc.fenceValue = ++g_fenceCounter;
+                    }
                 }
             }
         }
@@ -923,8 +984,9 @@ static bool installDX12Hooks(const ConfigBridge& bridge) {
 
 static void shutdown() {
     closeMenu();
+    flushPendingSave(true);
     if (g_gameHwnd && oWndProc) {
-        SetWindowLongPtrA(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(oWndProc));
+        SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(oWndProc));
         oWndProc = nullptr;
     }
 }

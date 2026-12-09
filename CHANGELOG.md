@@ -2,6 +2,26 @@
 
 All notable changes to **Battle Fatigue (Low HP Stance)** are documented in this file.
 
+## [2.2.2] - 2026-12-08
+
+### Fixed
+- **Player 1 / Player 2 toggles now apply instantly:** Disabling a side in the overlay while that fighter was already exhausted kept the stance on until the battle ended. Config changes (overlay or `F7`) are now enforced on the very next frame.
+- **Genuine stand-stuns are never cancelled:** The cleanup path only restores the locomotion cache when Battle Fatigue itself wrote it, so the game's own stand-stun reaction is no longer cleared (previously this could happen ~10x/second while the mod was turned **OFF**).
+- **No leftover stance on battle/pawn transitions:** The override is restored before fighter state is dropped (battle end, KO, character swap), so the fake stun values can no longer leak into the game's locomotion state machine.
+- **Disabling from the overlay restores the cache immediately**, matching the `F7` behaviour.
+- **Correct UE 5.1 GC flags** in object validation (`Garbage`, `Unreachable`, `PendingKill`); objects being collected are now rejected and live async-loaded objects are no longer misreported as invalid.
+- **Overlay GPU synchronization:** Added a DX12 fence so command allocators are never reset while still in flight (prevents possible `DEVICE_REMOVED` with frame generation or deep frame queues).
+- **All controllers supported in the overlay** (XInput slots 1–4, not only slot 1), so menu input never leaks to the Pause buttons underneath.
+
+### Changed
+- **Safer after game updates:** The Pause-menu integration is enabled only when every UI signature matches exactly once (validated game build), and the hardcoded `SSMenuButton` vtable call is checked before use. On an unrecognized build it disables itself and logs the build ID instead of risking a crash — the stance and the `F6` overlay keep working.
+- **Hotkeys (`F6` / `F7` / `F9`) only respond while the game window is focused.**
+- **Lower overhead:** Reflection lookups compare FNames without heap allocations (faster boot and no hitch when opening Pause); removed an unused pass-through hook.
+- **INI auto-save is debounced** and written off the input thread; settings shared between threads are now atomic.
+- Unicode-correct window subclassing (`SetWindowLongPtrW`), no hook teardown under the loader lock at process exit, and no forced log writes during gameplay when `logDebug=0`.
+
+---
+
 ## [2.2.1] - 2026-12-05
 
 ### Fixed
